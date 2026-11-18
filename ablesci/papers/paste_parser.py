@@ -7,17 +7,21 @@ def split_authors(value):
     return [a.strip().strip(";, ") for a in re.split(r"\s+and\s+|[;；]|\s*&\s*", value, flags=re.I) if a.strip()][:300]
 
 
-def make_record(title="", authors=None, doi="", source="text"):
+def make_record(title="", authors=None, doi="", source="text", year=None):
     title = re.sub(r"\s+", " ", title).strip(" \t\n.{}\"")
-    return dict(title=title[:2000], authors=authors or [], doi=doi_value(doi), format=source,
-                needs_review=not (title and doi), parser="local_rules")
+    record = dict(title=title[:2000], authors=authors or [], doi=doi_value(doi), format=source,
+                  needs_review=not (title and doi), parser="local_rules")
+    parsed_year = re.search(r"\b[12]\d{3}\b", str(year or ""))
+    if parsed_year:
+        record["year"] = int(parsed_year.group())
+    return record
 
 
 def bib_fields(text):
     """Read quoted/braced fields, including nested braces in a title."""
     fields = {}
     cursor = 0
-    while match := re.search(r"\b(doi|title|author)\s*=\s*", text[cursor:], re.I):
+    while match := re.search(r"\b(doi|title|author|year)\s*=\s*", text[cursor:], re.I):
         key = match[1].lower()
         start = cursor + match.end()
         if start >= len(text):
@@ -60,23 +64,25 @@ def parse_block(block):
                 current, value = tagged.groups()
                 if current in {"AU", "A1", "FAU"}:
                     authors.append(value.strip())
-                elif current in {"TI", "T1", "DO"}:
+                elif current in {"TI", "T1", "DO", "PY", "Y1", "DP"}:
                     fields[current] = value.strip()
             elif current in {"TI", "T1"} and line.startswith(" "):
                 fields[current] = fields.get(current, "") + " " + line.strip()
-        return make_record(fields.get("TI", fields.get("T1", "")), list(dict.fromkeys(authors)), fields.get("DO") or doi_value(block), source)
+        return make_record(fields.get("TI", fields.get("T1", "")), list(dict.fromkeys(authors)), fields.get("DO") or doi_value(block),
+                           source, fields.get("PY") or fields.get("Y1") or fields.get("DP"))
     if re.match(r"\s*@\w+\s*[{(]", block):
         fields = bib_fields(block)
-        return make_record(fields.get("title", ""), split_authors(fields.get("author", "")), fields.get("doi", ""), "BibTeX")
+        return make_record(fields.get("title", ""), split_authors(fields.get("author", "")), fields.get("doi", ""), "BibTeX", fields.get("year"))
     title_match = re.search(r"(?im)^\s*(?:标题|题名|title)\s*[:：]\s*(.+)$", block)
     author_match = re.search(r"(?im)^\s*(?:作者|authors?)\s*[:：]\s*(.+)$", block)
     doi = doi_value(block)
     if title_match:
-        return make_record(title_match[1], split_authors(author_match[1]) if author_match else [], doi, "labeled")
+        year = re.search(r"(?im)^\s*(?:年份|出版年|year)\s*[:：]\s*([12]\d{3})\b", block)
+        return make_record(title_match[1], split_authors(author_match[1]) if author_match else [], doi, "labeled", year[1] if year else None)
     # APA-like author (year). Title. Journal ...
-    citation = re.match(r"\s*(.+?)\s*\((?:19|20)\d{2}[a-z]?\)\s*[.。]\s*(.+?)(?:[.。]\s|$)", block, re.S)
+    citation = re.match(r"\s*(.+?)\s*\(((?:19|20)\d{2})[a-z]?\)\s*[.。]\s*(.+?)(?:[.。]\s|$)", block, re.S)
     if citation:
-        return make_record(citation[2], split_authors(citation[1]), doi, "citation")
+        return make_record(citation[3], split_authors(citation[1]), doi, "citation", citation[2])
     candidates = []
     for line in block.splitlines():
         if re.match(r"(?i)^\s*(?:authors?|作者)\s*[:：]", line):
@@ -142,7 +148,7 @@ def parse_references(text):
         record = parse_block(block)
         if not (record["title"] or record["doi"]):
             continue
-        key = record["doi"] or record["title"].casefold()
+        key = record["doi"] or (record["title"].casefold(), tuple(record["authors"]), record.get("year"))
         if key not in seen:
             records.append(record)
             seen.add(key)

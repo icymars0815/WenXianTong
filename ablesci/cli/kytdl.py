@@ -14,10 +14,11 @@ import sys
 import time
 from pathlib import Path
 
-from ablesci.cli.kytdl_client import ApiError, Client, ServiceDown, WAIT_MAX_SECONDS, wait_until
+from ablesci.cli.kytdl_client import ApiError, Client, DEFAULT_BASE, ServiceDown, TOKEN_PATH, WAIT_MAX_SECONDS, wait_until
 
 OK, BUSINESS, DOWN, DENIED, NEEDS = 0, 1, 2, 3, 4
-BINARY_IMPORTS = (".docx", ".doc")
+BINARY_IMPORTS = (".docx", ".doc", ".csv")
+LOCAL_LOOKUP_HINT = "没有 DOI 的条目可用 kytdl library find --title 查找候选。补充 DOI 或完整标题和作者后重试。"
 
 
 def clip(text, size):
@@ -37,7 +38,9 @@ def render(value, indent=0):
     elif isinstance(value, list):
         for item in value:
             if isinstance(item, dict):
-                print("%s- %s" % (pad, "  ".join("%s=%s" % (k, clip(v, 60)) for k, v in item.items() if v not in (None, "", [], {}))))
+                fields = (f"{key}={item_value if key in ('path', 'pdf_absolute_path') else clip(item_value, 60)}"
+                          for key, item_value in item.items() if item_value not in (None, "", [], {}))
+                print(f"{pad}- {'  '.join(fields)}")
             else:
                 print("%s- %s" % (pad, item))
     else:
@@ -49,9 +52,11 @@ def read_source(source, allow_text=False):
     if source == "-":
         return "text", sys.stdin.read()
     path = Path(source)
-    if allow_text and not path.is_file() and (len(source) > 200 or not path.suffix or "/" in source and source.lower().startswith(("10.", "doi", "http"))):
-        return "text", source
     if not path.is_file():
+        suffix = path.suffix
+        if allow_text and (len(source) > 200 or suffix in ("", ".") or any(c.isspace() for c in suffix)
+                           or source.lower().startswith(("10.", "doi", "http"))):
+            return "text", source
         raise ValueError("找不到文件：" + source)
     binary = path.read_bytes()
     if path.suffix.lower() in BINARY_IMPORTS:
@@ -119,24 +124,65 @@ def cmd_status(client, args):
                 batches=[dict(id=b["id"], phase=b["phase"], current_step=b.get("current_step"), total=b["total"]) for b in st.get("batches", [])[:5]]), OK
 
 
-def cmd_import(client, args):
+def import_source(client, args, start=False):
     kind, payload = read_source(args.source, getattr(args, "allow_text", False))
+
+    def post(route, body):
+        if start:
+            return ensure_running(client, probe=lambda: client.post(route, body))
+        return client.post(route, body)
+
     if kind == "file":
         name, binary = payload
-        parsed = client.post("/api/parse-file", {"filename": name, "base64": base64.b64encode(binary).decode()})
-        reply = client.post("/api/import", {"records": parsed["records"]}) if parsed["records"] else {}
-    else:
-        reply = client.post("/api/import", {"text": payload}) if payload.strip() else {}
-    if not reply.get("batch_id"):
+        parsed = post("/api/parse-file", {"filename": name, "base64": base64.b64encode(binary).decode()})
+        return post("/api/import", {"records": parsed["records"]}) if parsed["records"] else {}
+    return post("/api/import", {"text": payload}) if payload.strip() else {}
+
+
+def cmd_import(client, args):
+    reply = import_source(client, args)
+    batch = reply.get("batch_id")
+    hits, conflicts = reply.get("local_hits", []), reply.get("reference_conflicts", [])
+    reviews = reply.get("reference_reviews", [])
+    if not (batch or hits or conflicts or reviews):
         return dict(ok=False, error="没有可导入的新文献（空内容、无法识别或全部重复）"), BUSINESS
-    return dict(ok=True, batch_id=reply["batch_id"], count=reply["count"], skipped_duplicates=reply["skipped_duplicates"],
-                next="kytdl wait %s --until awaiting_confirmation,done" % reply["batch_id"]), OK
+    needs = bool(conflicts or reviews)
+    out = dict(ok=not needs, batch_id=batch, count=reply["count"], skipped_duplicates=reply["skipped_duplicates"])
+    if hits:
+        out["local_hits"] = hits
+    if conflicts:
+        out["reference_conflicts"] = conflicts
+    if reviews:
+        out["reference_reviews"] = reviews
+    if reply.get("needs_local_identity"):
+        out["local_lookup_hint"] = LOCAL_LOOKUP_HINT
+    if batch:
+        out["next"] = "kytdl wait %s --until awaiting_confirmation,done" % batch
+    return out, NEEDS if needs else OK
 
 
 def cmd_search(client, args):
     reply = client.post("/api/literature-search", dict(query=args.query, cursor=args.cursor, year_from=args.year_from,
                          year_to=args.year_to, open_access=args.open_access, page_size=args.page_size, mode=args.mode, source=args.source))
     return dict(ok=True, **reply), OK
+
+
+def cmd_library(client, args):
+    if args.library_command == "find":
+        endpoint, timeout = "/api/library/find", 30
+        body = dict(query=args.query, doi=args.doi, title=args.title, year=args.year, limit=args.limit)
+    else:
+        endpoint, timeout = "/api/library/backfill", 600
+        body = {"apply": args.apply}
+    try:
+        reply = client.post(endpoint, body, timeout=timeout)
+    except ServiceDown:
+        # The default service can be launched here; a separately configured service must already be running.
+        if not isinstance(client, Client) or client.base != DEFAULT_BASE or client.token_path.resolve() != TOKEN_PATH.resolve():
+            raise
+        ensure_running(client)
+        reply = client.post(endpoint, body, timeout=timeout)
+    return reply, OK if reply["ok"] else BUSINESS
 
 
 def cmd_check(client, args):
@@ -153,6 +199,8 @@ def cmd_check(client, args):
 def cmd_oa(client, args):
     if args.download:
         reply = client.post("/api/mcp/oa-fetch", {"doi": args.doi})
+        if reply.get("via") == "local_library":
+            return reply, OK
         if not reply.get("started"):
             return dict(ok=False, error="未开始：" + reply.get("reason", ""), id=reply.get("id")), BUSINESS
         return dict(ok=True, started=True, id=reply["id"], next="kytdl wait %s --until oa_finished; kytdl result %s" % (reply["id"], reply["id"])), OK
@@ -299,10 +347,11 @@ GET_WAIT_DEFAULT = 300
 DECISION_GRACE = 90     # an answer that fully matches is adopted by the background flow within a pass or two
 
 
-def ensure_running(client, wait=20):
+def ensure_running(client, wait=20, probe=None):
     """Start the service in the background (no window) when it is not running; its output goes to data/logs."""
+    probe = probe or client.state
     try:
-        return client.state()
+        return probe()
     except ServiceDown:
         pass
     # CREATE_NO_WINDOW gives the service a hidden console that its children (the browser driver node.exe) inherit.
@@ -318,7 +367,7 @@ def ensure_running(client, wait=20):
     while time.monotonic() < deadline:
         time.sleep(1)
         try:
-            return client.state()
+            return probe()
         except ServiceDown:
             if process.poll() is not None:
                 raise ServiceDown("后台服务没能启动（端口 8769 被占用或已有实例），请查看 data/logs 中最新的 server 日志") from None
@@ -494,53 +543,72 @@ def cmd_watch(client, args):
     return out, OK if out["all_done"] else NEEDS if finished else BUSINESS
 
 
+def get_result_row(client, item, status):
+    row = dict(id=item["id"], title=clip(item.get("title") or item.get("doi"), 80), doi=item.get("doi", ""), status=status,
+               reward=item.get("request_reward"), note=clip(item.get("note"), 120))
+    if status == "done":
+        result = client.post("/api/mcp/result", {"id": item["id"]})
+        if result.get("local_path"):
+            row.update(path=result["local_path"], verification=(result.get("verification") or {}).get("status"), via=result.get("via"))
+            if result.get("version"):
+                row["version"] = result["version"]
+        else:
+            row.update(status="file_unavailable", note="原任务已完结，但已找不到 PDF。")
+    if item.get("_spending_request"):
+        row.update(item["_spending_request"], reason="daily_cap_reached")
+    return row
+
+
 def cmd_get(client, args):
-    st = ensure_running(client)
-    reply, code = cmd_import(client, args)
-    if code != OK:
-        # Everything already in the library: report those papers instead of an empty import.
-        import re
-        kind, payload = read_source(args.source, True)
-        text = payload if kind == "text" else ""
-        dois = {d.lower().rstrip(".,;)") for d in re.findall(r"10\.\d{4,9}/[^\s,;]+", text)}
-        known = [i for i in st["items"] if (i.get("doi") or "").lower() in dois]
-        if not known:
-            return reply, code
-        rows = [dict(id=i["id"], title=clip(i.get("title") or i.get("doi"), 80), doi=i.get("doi"), status=get_row(i, None, {}, 0)[0],
-                     note=clip(i.get("note"), 120)) for i in known]
-        return dict(ok=True, already_in_library=True, papers=rows,
-                    next=["这些文献已在库中：done 的用 kytdl result <id> 取路径；其余告诉用户当前状态"]), OK
-    batch_id = reply["batch_id"]
-    if args.no_wait:
-        return dict(ok=True, batch_id=batch_id, count=reply.get("count"), skipped_duplicates=reply.get("skipped_duplicates", 0),
-                    next="kytdl watch %s --json（后台运行：每有变化输出一行；出错的行带 next）" % batch_id), OK
-    wait = max(5, min(args.wait, WAIT_MAX_SECONDS))
-    # progress goes to stderr line by line, so a waiting caller sees what is happening; the summary stays on stdout
-    rows, _, _ = track(client, batch_id, wait, stream(args, sys.stderr), auto=takeover_auto(st))
-    out = []
-    for item, status, _ in rows:
-        row = dict(id=item["id"], title=clip(item.get("title") or item.get("doi"), 80), doi=item.get("doi", ""), status=status,
-                   reward=item.get("request_reward"), note=clip(item.get("note"), 120))
-        if status == "done":
-            result = client.post("/api/mcp/result", {"id": item["id"]})
-            row.update(path=result.get("local_path", ""), verification=(result.get("verification") or {}).get("status"))
-        if item.get("_spending_request"):
-            row.update(item["_spending_request"], reason="daily_cap_reached")
-        out.append(row)
-    need = [r for r in out if r["status"] in ("needs_points", "needs_check", "needs_person", "download_failed")]
+    reply = import_source(client, args, start=True)
+    batch_id = reply.get("batch_id")
+    existing = set(reply.get("existing_item_ids", []))
+    conflicts = reply.get("reference_conflicts", [])
+    reviews = reply.get("reference_reviews", [])
+    out = reply.get("local_hits", []) + conflicts + reviews
+    skipped = reply.get("skipped_duplicates", 0)
+    if not (batch_id or existing or out):
+        return dict(ok=False, error="没有可获取的文献（空内容或无法识别）"), BUSINESS
+    st = client.state() if batch_id or existing else {}
+    batches = {b["id"]: b for b in st.get("batches", [])}
+    for item in st.get("items", []):
+        if item["id"] in existing:
+            batch = batches.get(item.get("request_batch_id") or item.get("batch_id"))
+            status, _ = get_row(item, batch, {}, time.monotonic())
+            out.append(get_result_row(client, item, status))
+    if args.no_wait and batch_id:
+        result = dict(ok=not (conflicts or reviews), batch_id=batch_id, count=reply.get("count"), skipped_duplicates=skipped,
+                      next="kytdl watch %s --json（后台运行：每有变化输出一行；出错的行带 next）" % batch_id)
+        if out:
+            result["papers"] = out
+        if reply.get("needs_local_identity"):
+            result["local_lookup_hint"] = LOCAL_LOOKUP_HINT
+        return result, NEEDS if conflicts or reviews else OK
+    if batch_id:
+        wait = max(5, min(args.wait, WAIT_MAX_SECONDS))
+        rows, _, _ = track(client, batch_id, wait, stream(args, sys.stderr), auto=takeover_auto(st))
+        out.extend(get_result_row(client, item, status) for item, status, _ in rows)
+    need = [r for r in out if r["status"] in ("needs_points", "needs_check", "needs_person", "download_failed",
+                                            "reference_mismatch", "file_unavailable", "needs_reference")]
     hints = []
+    if conflicts:
+        hints.append("请核对文献标题和 DOI 后重新获取对应条目。")
+    if reply.get("needs_local_identity"):
+        hints.append(LOCAL_LOOKUP_HINT)
+    if any(r["status"] == "file_unavailable" for r in out):
+        hints.append("用 kytdl get 重新获取 PDF 缺失的条目。")
     if any(r["status"] == "download_failed" for r in out):
         hints.append("download_failed：已有人应助但下载中断，运行 kytdl retry <id> 重试；连续 2 次仍失败再告诉用户")
     if any(r.get("reason") == "daily_cap_reached" for r in out):
         hints.append("daily_cap_reached：立即向用户询问各行 prompt；同意具体新上限后运行 confirmation_command，再继续 watch")
-    if any(r["status"] == "needs_points" and r.get("reason") != "daily_cap_reached" for r in out):
+    if batch_id and any(r["status"] == "needs_points" and r.get("reason") != "daily_cap_reached" for r in out):
         hints.append("needs_points：先运行 kytdl confirm %s 看预览，告诉用户要花多少积分；同意后加 --confirmed" % batch_id)
     if any(r["status"] == "needs_check" for r in out):
         hints.append("needs_check：kytdl text <id> --json 读取本地 Markdown，有疑点 kytdl pages <id> 看首页图。先检查 review_blockers；科研通文件用 kytdl verify <id> --doi ... --title-file ... --confirmed（Markdown 证据需 --evidence markdown --sha256 ...）；"
                      "免费全文文件由 AI 比对首页标题/作者：同一篇 kytdl resolve <id> keep --confirmed，不是 request --confirmed（改走科研通）")
     if any(r["status"] in ("waiting_answer", "downloading", "adopting", "screening", "publishing", "requesting") for r in out):
         hints.append("仍在进行的条目会在后台继续；结果出来后用 kytdl inbox 查看并告诉用户")
-    return dict(ok=not need, batch_id=batch_id, skipped_duplicates=reply.get("skipped_duplicates", 0), papers=out, next=hints), (NEEDS if need else OK)
+    return dict(ok=not need, batch_id=batch_id, skipped_duplicates=skipped, papers=out, next=hints), (NEEDS if need else OK)
 
 
 def parse_rewards(values, ids):
@@ -727,6 +795,20 @@ def parser():
     s.add_argument("--mode", choices=["keyword", "exact", "semantic"], default="keyword")
     s.add_argument("--source", choices=["openalex", "pubmed"], default="openalex")
     s.set_defaults(run=cmd_search)
+    s = sub.add_parser("library", help="search the local PDF library or backfill verified historical PDFs")
+    library = s.add_subparsers(dest="library_command", required=True)
+    s = library.add_parser("find", parents=[common], help="query by DOI, title, keyword or year")
+    s.add_argument("query", nargs="?", default="", help="keyword or DOI")
+    s.add_argument("--doi", default="", help="exact DOI")
+    s.add_argument("--title", default="", help="title keywords")
+    s.add_argument("--year", type=int)
+    s.add_argument("--limit", type=int, default=50)
+    s.set_defaults(run=cmd_library)
+    s = library.add_parser("backfill", parents=[common], help="preview or copy verified historical PDFs into the library")
+    mode = s.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", dest="apply", action="store_false", help="preview without writing (default)")
+    mode.add_argument("--apply", action="store_true", help="copy eligible PDFs and update the library index")
+    s.set_defaults(run=cmd_library, apply=False)
     s = sub.add_parser("oa", parents=[common], help="look up (or with --download fetch) the open-access PDF of a DOI")
     s.add_argument("doi")
     s.add_argument("--download", action="store_true")

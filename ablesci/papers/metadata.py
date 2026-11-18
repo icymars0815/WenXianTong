@@ -105,19 +105,23 @@ def merge_retraction(parts):
 
 def openalex_record(raw):
     flag = raw.get("is_retracted")
+    journal = ((raw.get("primary_location") or {}).get("source") or {}).get("display_name")
     return dict(retraction=dict(retracted=flag if isinstance(flag, bool) else None, updates=[], source="OpenAlex"), doi=doi_value(raw.get("doi", "")), title=str(raw.get("title") or "")[:2000],
                 authors=[str(a.get("author", {}).get("display_name", ""))[:200] for a in raw.get("authorships", [])][:300],
                 abstract=reconstruct_abstract(raw.get("abstract_inverted_index")),
-                year=raw.get("publication_year"), source="OpenAlex")
+                year=raw.get("publication_year"), journal=str(journal or "")[:300], source="OpenAlex")
 
 
 def crossref_record(raw):
     raw = raw.get("message", {})
     titles = raw.get("title") or []
+    journals = raw.get("container-title") or []
+    dates = (raw.get("published") or {}).get("date-parts") or []
+    year = dates[0][0] if dates and isinstance(dates[0], list) and dates[0] else None
     return dict(retraction=crossref_retraction(raw), doi=doi_value(raw.get("DOI", "")), title=html.unescape(titles[0])[:2000] if titles else "",
                 authors=[" ".join(filter(None, [a.get("given", ""), a.get("family", "")])) or a.get("name", "") for a in raw.get("author", [])][:300],
                 abstract=html.unescape(re.sub(r"<[^>]*>", " ", raw.get("abstract") or ""))[:30000],
-                source="Crossref")
+                year=year, journal=html.unescape(journals[0])[:300] if journals else "", source="Crossref")
 
 
 def fetch_metadata(doi, cache_root, email=""):
@@ -148,7 +152,7 @@ def _fetch_metadata(doi, cache_root, email):
     encoded = quote(doi, safe="/")
     mail = quote(email, safe="@")
     providers = [("OpenAlex", "https://api.openalex.org/works/https://doi.org/" + encoded +
-                  "?select=doi,title,authorships,abstract_inverted_index,publication_year,is_retracted" + ("&mailto=" + mail if mail else ""), openalex_record),
+                  "?select=doi,title,authorships,abstract_inverted_index,publication_year,primary_location,is_retracted" + ("&mailto=" + mail if mail else ""), openalex_record),
                  ("Crossref", "https://api.crossref.org/works/" + encoded + ("?mailto=" + mail if mail else ""), crossref_record)]
     result = dict(doi=doi, status="unavailable", sources=[], errors=[], field_sources={}, fetched_at=now(), cached_at=time.time())
     retraction_parts = []
@@ -160,7 +164,7 @@ def _fetch_metadata(doi, cache_root, email):
             retraction_parts.append(record.get("retraction"))
             result["sources"].append(source)
             result["status"] = "available"
-            for field in ("title", "authors", "abstract", "year"):
+            for field in ("title", "authors", "abstract", "year", "journal"):
                 if record.get(field) and not result.get(field):
                     result[field] = record[field]
                     result["field_sources"][field] = source

@@ -1,10 +1,11 @@
 """Request pipeline: stage derivation, gate and next-step planning (pure) plus a small scheduler.
 The scheduler only enqueues steps that need no user decision, one at a time, through the serial browser agent."""
 import threading
+import time
 from ablesci.system import applog
 from datetime import datetime
 
-from ablesci.papers import oa_fetch
+from ablesci.papers import local_library, oa_fetch
 from ablesci.flow import settings as app_settings
 from ablesci.papers import zotero_bridge
 from ablesci.flow.core import doi_value, now as clock, review_blockers
@@ -51,7 +52,7 @@ def stage_of(item):
         return "attention"
     if site and site not in DONE + WAITING + FULFILLED:
         return "attention"
-    if item.get("done_via") == "oa" and item.get("pdf"):
+    if item.get("done_via") in ("oa", "local_library") and item.get("pdf"):
         return "done"
     if status == "oa_review" and item.get("pdf") and item.get("source") == "import":
         return "oa_review"   # open-access file whose identity check was not a full match: waits for the user, blocks nothing
@@ -475,6 +476,8 @@ class Pipeline:
         self.oa_running = None
         self.oa_thread = None
         self._oa_lock = threading.Lock()
+        self.library_thread = None
+        self._library_retry = {}
         self.stopped = threading.Event()
         self.woken = threading.Event()
         self.kick_enabled = False   # set by the real entry point only; isolated test servers never wake the loop early
@@ -546,6 +549,46 @@ class Pipeline:
                 self.zotero_step()
             except Exception as exc:
                 applog.record(self.store, "zotero", "step", exc)
+            try:
+                self.library_step()
+            except Exception as exc:
+                applog.record(self.store, "library", "step", exc)
+
+    def library_step(self):
+        """Archive newly verified acquisitions outside the site scheduler."""
+        if self.library_thread and self.library_thread.is_alive():
+            return None
+        cutoff = time.monotonic()
+        pending = [i["id"] for i in self.store.snapshot()["items"] if i.get("library_archive_pending")]
+        pending_ids = set(pending)
+        self._library_retry = {iid: retry for iid, retry in self._library_retry.items() if iid in pending_ids}
+        ids = [iid for iid in pending if self._library_retry.get(iid, 0) <= cutoff]
+        if ids:
+            self.library_thread = threading.Thread(target=self._archive_pending, args=(ids,), daemon=True)
+            self.library_thread.start()
+        return ids
+
+    def _archive_pending(self, ids):
+        for iid in ids:
+            item = self.store.get(iid) or {}
+            if not item.get("library_archive_pending"):
+                continue
+            try:
+                local_library.archive(self.store.root, item)
+            except (OSError, ValueError) as exc:
+                # A locked index or unavailable disk should not stall the next item or the queue.
+                if iid not in self._library_retry:
+                    self.store.event("本地文献库归档未完成，文件仍可从任务获取：" + (item.get("title") or "")[:40],
+                                     item_id=iid, kind="library")
+                applog.record(self.store, "library", "archive", exc, item_id=iid)
+                if not isinstance(exc, local_library.ArchiveConflict):
+                    self._library_retry[iid] = time.monotonic() + 300
+                    continue
+            with self.store.lock:
+                current = self.store.get(iid) or {}
+                if current.get("library_archive_pending") and local_library.tracking_key(current) == local_library.tracking_key(item):
+                    self.store.update(iid, library_archive_pending=False)
+            self._library_retry.pop(iid, None)
 
     # ---- optional Zotero integration (zotero_bridge): local only, never blocks anything else ----
     zotero_offers = None   # zotero_bridge.FileOffers, set by app.make_server together with file_base
@@ -728,7 +771,7 @@ class Pipeline:
             # Belt and braces next to Store.add: never auto-confirm a DOI this account already has outside the queue.
             elsewhere = {doi_value(i.get("doi") or "") for i in items if i.get("doi") and stage_of(i) != "queued"}
             wanted = [iid for iid in batch.get("item_ids", []) if iid in by_id and intake.classify(by_id[iid])["checked"]
-                      and doi_value(by_id[iid].get("doi") or "") not in elsewhere]
+                      and not by_id[iid].get("recovery_of") and doi_value(by_id[iid].get("doi") or "") not in elsewhere]
             rewards = {iid: by_id[iid].get("request_reward") or default for iid in wanted}
             cheap = [iid for iid in wanted if rewards[iid] <= limit]
             ask = [iid for iid in wanted if iid not in cheap]
@@ -875,9 +918,12 @@ class Pipeline:
                 pass
 
     def oa_run(self, item_id, human=False, lookup_only=False, only_url=None):
+        from ablesci.flow import intake
         store = self.store
         item = store.get(item_id)
         if not item:
+            return
+        if not human and intake.use_local_result(store, item):
             return
         prefs = store.snapshot().get("preferences", {})
         email, core_key = prefs.get("oa_contact_email", ""), prefs.get("core_api_key", "")
@@ -1023,8 +1069,11 @@ class Pipeline:
             return False
         if planned["action"] in ("publish", "prepare"):
             target = self.store.get(planned["item_id"])
-            if not target or target.get("request_confirmed") is not True:
-                return False   # never touch 科研通 for an item the user has not confirmed
+            if not target or stage_of(target) != "queued" or target.get("request_confirmed") is not True:
+                return False
+            from ablesci.flow import intake
+            if intake.use_local_result(self.store, target):
+                return False
         if planned["action"] == "oa_fetch":
             self.oa_start(planned["item_id"])
             return True

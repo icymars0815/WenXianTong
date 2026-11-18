@@ -21,29 +21,53 @@ def route_import(c, h, body, path, origin):
             raise ValueError("每次最多导入 200 篇")
         if any(not isinstance(r, dict) or not isinstance(r.get("authors", []), list)
                or any(r.get(k) is not None and not isinstance(r.get(k), str) for k in ("title", "doi"))
+               or (r.get("year") is not None and type(r["year"]) not in (str, int))
                for r in body["records"]):
             raise ValueError("文献记录须为对象，作者须为列表")
         source = "AI整理" if body.get("ai_assisted") is True else "text"
-        records = [make_record(r.get("title") or "", [str(a)[:200] for a in r.get("authors", [])][:300], r.get("doi") or "", source) for r in body["records"]]
+        records = [make_record(r.get("title") or "", [str(a)[:200] for a in r.get("authors", [])][:300], r.get("doi") or "", source,
+                               r.get("year")) for r in body["records"]]
+        if any(r.get("year") not in (None, "") and not record.get("year") for r, record in zip(body["records"], records)):
+            raise ValueError("出版年须含四位年份")
         if any(not r["title"] and not r["doi"] for r in records):
             raise ValueError("每条文献至少需要有效标题或 DOI")
     else:
         records = parse_references(body.get("text", ""))
     batch_id = intake.new_batch_id()
-    for record in records:
-        store.add(record["title"], record["doi"], account_id=accounts.active_id, authors=record["authors"], import_format=record["format"],
-                  batch_id=batch_id, request_confirmed=False,
-                  submitted_reference=dict(title=record["title"], doi=record["doi"], authors=list(record["authors"])))
-    new_ids = [i["id"] for i in store.snapshot()["items"] if i.get("batch_id") == batch_id]
-    count = len(new_ids)
+    active = accounts.active_id
+    new_ids, existing_ids, local_hits, reference_conflicts, reference_reviews = [], [], [], [], []
+    skipped = 0
+    needs_local_identity = False
+    for record, outcome in zip(records, intake.local_results(store, records)):
+        result = outcome or intake.queue_record(store, record, active, batch_id=batch_id)
+        if result.get("status") == "done":
+            if any(hit["doi"] == result["doi"] for hit in local_hits):
+                skipped += 1
+            else:
+                local_hits.append(result)
+        elif result.get("status") == "reference_mismatch":
+            reference_conflicts.append(result)
+        elif result.get("status") == "needs_reference":
+            reference_reviews.append(result)
+            needs_local_identity = True
+        else:
+            needs_local_identity |= not record["doi"]
+            if result["existing"]:
+                if result["id"] not in new_ids and result["id"] not in existing_ids:
+                    existing_ids.append(result["id"])
+                skipped += 1
+            else:
+                new_ids.append(result["id"])
     if new_ids:
-        intake.create_batch(store, batch_id, accounts.active_id, new_ids,
+        intake.create_batch(store, batch_id, active, new_ids,
                             origin="mcp" if body.get("mcp_call") is True else "app")
-    store.event(f"已导入 {count} 条新文献，重复项已跳过。尚未发布求助。")
-    if new_ids and pipeline.auto_screen:
-        pipeline.screen_step()
-    return h.respond(200, {"ok": True, "batch_id": batch_id if new_ids else None, "count": count, "item_ids": new_ids,
-                              "skipped_duplicates": max(0, len(records) - count)})
+        store.event(f"已导入 {len(new_ids)} 条新文献，重复项已跳过。尚未发布求助。")
+        if pipeline.auto_screen:
+            pipeline.screen_step()
+    return h.respond(200, dict(ok=True, batch_id=batch_id if new_ids else None, count=len(new_ids), item_ids=new_ids,
+                               skipped_duplicates=skipped, existing_item_ids=existing_ids, local_hits=local_hits,
+                               reference_conflicts=reference_conflicts, reference_reviews=reference_reviews,
+                               needs_local_identity=needs_local_identity))
 
 
 def route_parse(c, h, body, path, origin):

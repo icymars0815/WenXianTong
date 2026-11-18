@@ -1,20 +1,37 @@
-"""Literature search and OpenAlex key routes (POST /api/...), moved unchanged from app.do_POST in refactor stage 1.
+"""Literature search and OpenAlex key routes (POST /api/...).
 Each route(c, h, body, path, origin): c holds the server objects, h is the request handler; a route that does not
 respond itself gets {"ok": true} (see api_routes.dispatch)."""
 import os
 import re
 
+from ablesci.papers import local_library
+from ablesci.server.api_library import public_row
+
 
 def route_literature_search(c, h, body, path, origin):
-    openalex_vault = c.openalex_vault
+    query = (body.get("query"), body.get("cursor", "*"), body.get("year_from"), body.get("year_to"),
+             body.get("open_access", False), body.get("page_size", 50))
     if body.get("source") == "pubmed":
         from ablesci.papers.literature_search import search_pubmed
-        return h.respond(200, search_pubmed(body.get("query"), body.get("cursor", "*"), body.get("year_from"), body.get("year_to"),
-                                               body.get("open_access", False), body.get("page_size", 50)))
-    from ablesci.papers.literature_search import search_works
-    key = openalex_vault.load() if openalex_vault.exists() else os.environ.get("OPENALEX_API_KEY", "")
-    return h.respond(200, search_works(body.get("query"), body.get("cursor", "*"),
-                                          body.get("year_from"), body.get("year_to"), body.get("open_access", False), body.get("page_size", 50), body.get("mode", "keyword"), key))
+        reply = search_pubmed(*query)
+    else:
+        from ablesci.papers.literature_search import search_works
+        vault = c.openalex_vault
+        key = vault.load() if vault.exists() else os.environ.get("OPENALEX_API_KEY", "")
+        reply = search_works(*query, body.get("mode", "keyword"), key)
+    root = c.store.root
+    records = reply["records"]
+    try:
+        matches = [dict(public_row(root, match), file_status="available") if match is not None else None
+                   for match in local_library.match_many(root, records)]
+        reply["local_status"] = "ready"
+    except (OSError, ValueError):
+        matches = [None] * len(records)
+        reply.update(local_status="unavailable", local_notice="本地文献索引暂不可用，未能核对本地库存。")
+    for record, match in zip(records, matches):
+        record["in_local_library"] = bool(match) if reply["local_status"] == "ready" else None
+        record["local_hit"] = match
+    return h.respond(200, reply)
 
 
 def route_openalex_key(c, h, body, path, origin):

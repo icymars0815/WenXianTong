@@ -1,11 +1,17 @@
 """Intake review: import batches, free-source screening bookkeeping, the confirmation table and reward validation.
 Nothing here talks to 科研通; confirming only marks items (request_confirmed) so the pipeline may later act on them."""
+import hashlib
 import uuid
 from datetime import datetime
+from pathlib import Path
 
-from ablesci.flow.core import now, is_retracted
+import pymupdf
+
+from ablesci.flow.core import doi_value, now, is_retracted
 from ablesci.flow.pipeline import stage_of
-from ablesci.website import publish_policy as pp
+from ablesci.papers import local_library
+from ablesci.system import applog
+from ablesci.website import publish_policy as pp, reference_check
 from ablesci.flow import settings as app_settings
 
 REWARD_STEPS = (10, 20, 30, 50, 80, 100, 150, 200)
@@ -50,6 +56,128 @@ def default_reward(prefs, points=None):
     if not tiers:
         return value
     return max([v for v in tiers if v <= value] or [tiers[0]])
+
+
+def _reference_conflict(title, doi, known_title):
+    if title and known_title and not reference_check.title_agrees(title, known_title):
+        return dict(doi=doi, title=title, known_title=known_title, status="reference_mismatch",
+                    note="提交的标题与该 DOI 对应的本地记录不一致，请核对原始引用。")
+    return None
+
+
+def local_results(store, records):
+    """Find usable archives in a single index scan and check supplied titles."""
+    try:
+        matches = local_library.match_many(store.root, [dict(doi=r["doi"]) if r["doi"] else r for r in records])
+    except (OSError, ValueError) as exc:
+        applog.record(store, "library", "lookup", exc)
+        return [None] * len(records)
+    outcomes = []
+    for record, archived in zip(records, matches):
+        path = local_library.resolve_pdf(store.root, archived) if archived else None
+        outcome = None
+        if path and path.is_file():
+            outcome = _reference_conflict(record["title"], record["doi"], archived["title"]) or dict(
+                doi=archived["doi"], title=archived["title"], status="done", via="local_library", path=str(path),
+                verification=archived["verification"], archive_source=archived["source"], sha256=archived["sha256"],
+                version=archived["version"])
+        outcomes.append(outcome)
+    return outcomes
+
+
+def _completed_pdf(store, item):
+    relative = item.get("pdf")
+    if not relative:
+        return False
+    try:
+        path = (store.root / relative).resolve()
+        if not path.is_relative_to(store.root.resolve()) or not path.is_file():
+            return False
+        with pymupdf.open(path) as document:
+            if not document.is_pdf or not document.page_count or document.needs_pass or document.is_repaired:
+                return False
+        expected = (item.get("verification") or {}).get("sha256")
+        if isinstance(expected, str) and expected:
+            digest = hashlib.sha256()
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            return digest.hexdigest() == expected.lower()
+        return True
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def queue_record(store, record, account_id, batch_id=None):
+    """Register/match one item after a local archive miss."""
+    title, doi = record["title"], record["doi"]
+    with store.lock:
+        unavailable, title_only = [], []
+        duplicates = store.import_duplicates(title, doi, account_id)
+        for item in duplicates:
+            if not doi:
+                return dict(doi=doi, title=title, status="needs_reference", note="同名任务不足以确认是同一篇文献。")
+            if doi_value(item.get("doi", "")) != doi:
+                title_only.append(item["id"])
+                continue
+            completed = stage_of(item) == "done"
+            if completed and not _completed_pdf(store, item):
+                unavailable.append(item["id"])
+                continue
+            conflict = _reference_conflict(title, doi, item.get("title"))
+            if conflict:
+                return conflict
+            if completed and doi:
+                try:
+                    if local_library.archive(store.root, item):
+                        outcome = local_results(store, [record])[0]
+                        if outcome:
+                            return outcome
+                except (OSError, ValueError) as exc:
+                    applog.record(store, "library", "repair", exc, item_id=item["id"])
+            return dict(id=item["id"], existing=True)
+        original = dict(title=title, doi=doi, authors=list(record["authors"]))
+        if record.get("year"):
+            original["year"] = record["year"]
+        fields = dict(account_id=account_id, authors=record["authors"], import_format=record["format"],
+                      request_confirmed=False, submitted_reference=original)
+        if batch_id is not None:
+            fields["batch_id"] = batch_id
+        if unavailable:
+            fields["recovery_of"] = unavailable
+        return dict(id=store.add(title, doi, ignored_import_ids=unavailable + title_only, **fields), existing=False)
+
+
+def use_local_result(store, item):
+    """Recheck an existing queue item before online work, including items created before the library."""
+    if item.get("source") != "import" or stage_of(item) != "queued" or item.get("pdf"):
+        return False
+    original = item.get("submitted_reference") or {}
+    doi = doi_value(item.get("doi", ""))
+    if original.get("doi") and doi_value(original["doi"]) != doi:
+        return False
+    title = original.get("title") or item.get("cited_text") or item.get("title", "")
+    outcome = local_results(store, [dict(doi=doi, title=title, authors=original.get("authors", item.get("authors", [])),
+                                         year=original.get("year"))])[0]
+    if not outcome:
+        return False
+    with store.lock:
+        current = store.get(item["id"])
+        if not current or current.get("pdf") or stage_of(current) != "queued" or current.get("doi") != doi:
+            return True
+        if outcome["status"] == "reference_mismatch":
+            store.update(item["id"], status="attention", publish_blocked=True, note=outcome["note"],
+                         publish_check=dict(kind="unverified_reference"), oa_check=dict(status="reference_mismatch"))
+        else:
+            relative = Path(outcome["path"]).relative_to(store.root.resolve())
+            store.update(item["id"], title=current.get("title") or outcome["title"], doi=outcome["doi"], status="checked",
+                         pdf=str(relative), done_via="local_library", archive_version=outcome["version"],
+                         verification=dict(status=outcome["verification"],
+                                           sha256=outcome["sha256"], reason="已核对的本地归档"),
+                         request_confirmed=False, request_mcp_auto_publish=False,
+                         oa_check=None, note="已取得核对通过的本地归档 PDF。")
+            store.event("已取得本地归档 PDF：" + outcome["title"][:40], kind="library", item_id=item["id"])
+    return True
 
 
 # ---------- batches ----------
@@ -138,6 +266,8 @@ def classify(item, screened_done=True):
     def done(code, result, advice, checked=False, selectable=False):
         row.update(code=code, result=result, advice=advice, checked=checked, selectable=selectable)
         return row
+    if stage == "done" and item.get("done_via") == "local_library":
+        return done("local_done", "已取得核对通过的本地归档 PDF", "无需求助")
     if (item.get("publish_check") or {}).get("kind") == "unverified_reference":
         return done("reference_review", "原始引用尚未通过独立书目核实", item.get("note") or "核对 DOI、标题和作者，暂不发布")
     if item.get("request_confirmed") is True:
@@ -206,6 +336,7 @@ def public_batch(batch, items, prefs, points):
         r["reward"] = i.get("request_reward") or default_reward(prefs, points)
         rows.append(r)
     mine = [i for i in items if i.get("request_batch_id") == batch["id"] and i.get("request_confirmed") is True]
+    mine_ids = {i["id"] for i in mine}
     stages = [stage_of(i) for i in mine]
     total = len(items)
     with_doi = sum(1 for i in items if i.get("doi"))
@@ -213,7 +344,7 @@ def public_batch(batch, items, prefs, points):
     want = len(mine) if mine else sum(1 for r in rows if r["checked"])
     published = sum(1 for s in stages if s in ("submitted", "fulfilled", "downloading", "awaiting_decision", "done"))
     got = sum(1 for s in stages if s in ("fulfilled", "downloading", "awaiting_decision", "done"))
-    finished = sum(1 for s in stages if s == "done") + sum(1 for r in rows if r["code"] == "oa_done")
+    finished = sum(1 for s in stages if s == "done") + sum(1 for r in rows if r["code"] in ("oa_done", "local_done") and r["id"] not in mine_ids)
     # a submit click still being confirmed is progress, and a scheduled retry is not an error (real 2026-11-10: "0/3 error")
     in_flight = [i for i in mine if stage_of(i) == "attention" and (i.get("publish_action") or {}).get("status") == "attempted"
                  and (i.get("publish_check") or {}).get("kind") == "submitting"]

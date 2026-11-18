@@ -1,131 +1,71 @@
 # 文献通互助（WenXianTong）
 
-让 AI 助手（Claude Code、Codex 等能运行命令的 AI）替你把文献下载下来。你只需要告诉 AI 要哪些文献；
-它先找合法的免费全文，找不到再用**你自己的**科研通账户发求助、等应助、下载、核对、采纳。
-全程没有窗口、不弹通知，只有两种情况会通过 AI 找你：**要花积分**（超过你同意的额度）和**有结果**（下载好了 / 拿不到 / 积分不够 / 需要登录）。
+把 DOI 或参考文献清单交给文献通，就能先找回这台电脑上已有的 PDF。缺少的文献会继续查找免费全文；需要向科研通求助时，再按你同意的积分额度办理。你可以自己用命令行，也可以把清单交给能运行命令的 AI 助手。[AI 操作指南](AI_GUIDE.md)
 
-> 第三方开源工具（GNU AGPL-3.0，免费），不是科研通（ablesci.com）官方程序，与科研通无任何隶属或授权关系；付费购买即属受骗。
-> 不使用 Sci-Hub 等影子图书馆。请遵守著作权法、出版商许可、所在机构规定和科研通规则。使用前请读 [DISCLAIMER.md](DISCLAIMER.md)。
-> 这是旧版图形界面工具（已停止维护）的命令行继任版本。原名“科研通下载器 AI 版”，1.4.0 起改名为文献通互助。
+## 安装与更新
 
-## 它做什么
-
-```
-你：帮我下载这几篇 → AI 运行 kytdl get
-                         ├─ 免费全文（OpenAlex / Unpaywall / Europe PMC / PMC / arXiv …）→ 下载并核对 DOI、标题
-                         └─ 找不到 → 用你的科研通账户发求助（每篇 ≤ 你设的免确认额度，默认 10 分）
-                                      → 检查应助（发布后 1 分钟×5、5 分钟×5，再逐步放慢）
-                                      → 下载 → 核对 DOI/标题/作者/摘要 → 吻合则自动采纳
-AI ← kytdl inbox：后台到达的结果
-```
-
-不会替你做的事：登录和验证码、驳回、超过每日上限或保留积分的花费、超过你同意金额的悬赏。
-
-## 安装（Windows 10/11）
-
-需要：Python 3.10 或更高；Google Chrome 或 Microsoft Edge（Windows 自带 Edge，所以不用另外下载浏览器）。
+Windows 10/11 需要 Python 3.10 或更高版本，以及 Edge 或 Chrome。在命令提示符中运行：
 
 ```bat
 git clone https://github.com/icymars0815/WenXianTong.git
 cd WenXianTong
 install.cmd
+kytdl start
 ```
 
-`install.cmd` 会在本目录建 `.venv`、安装 4 个依赖（playwright、PyMuPDF、certifi、olefile），最后运行 `kytdl doctor` 自检。
-没有 Python 时它会提示安装方法（例如 `winget install -e --id Python.Python.3.13`）。重复运行是安全的。
+安装脚本会准备 Python 环境并运行自检。以下示例均在项目目录中执行；在 PowerShell 中可用 `.\kytdl.cmd` 代替 `kytdl`。已有安装请在当前任务结束后运行 `kytdl stop`，更新代码，再运行 `install.cmd` 和 `kytdl start`，让后台加载新功能。
 
-也可以直接把这句话交给 AI：
-
-> 把 https://github.com/icymars0815/WenXianTong 克隆到本机，运行 install.cmd，然后按 AI_GUIDE.md 帮我设置。
-
-## 第一次使用（一次性的三步）
-
-以下命令都在项目目录里运行（`kytdl` 即 `kytdl.cmd`）：
+## 获取一篇或一批文献
 
 ```bat
-kytdl start          :: 后台启动服务（没有窗口）
-kytdl login          :: 打开科研通登录窗口，你自己扫码/输验证码，只需一次
-kytdl ai on          :: 显示 AI 接管规则；你同意后：kytdl ai on --confirmed
+kytdl get "一篇论文的 DOI"
+kytdl get 清单.txt --no-wait --json
 ```
 
-`kytdl ai on --confirmed` 是唯一需要的设置：每篇不超过 10 分的求助不再逐条问你（`--auto-max N` 可改为 0–50，0 表示每篇都问），
-每日花费上限 200 分，保留 50 分。`kytdl status` 里 `needs_user` 为空就表示一切就绪。想开机自动运行：`kytdl autostart on`。
+将第一条命令的引号内容替换为 DOI。清单可以每行写一个 DOI，也可以使用完整引用。程序先查自己的本地库并验证文件内容。**全部命中会直接返回 PDF 的完整路径**，无需科研通登录、积分或 Zotero。没有 DOI 的引用可用完整题名和作者匹配；提供年份时也会核对年份。
 
-## 日常：交给 AI
+一批中只有部分命中时，`--no-wait` 会立即给出可交付的本地路径和其余任务的批次号。用返回的批次号运行 `kytdl watch <批次号> --json` 跟踪进展；稍后可用 `kytdl inbox` 查看后台通知。想按主题发现新文献时，运行 `kytdl search "关键词"` 搜索 OpenAlex，或加 `--source pubmed` 搜索 PubMed。在线检索结果会标出本地库存。
 
-两种场景：
+## 查自己的文献库
 
-1. **你给清单**：“帮我下载这些” → AI 运行 `kytdl get 清单.txt --no-wait`（或直接传 DOI / 参考文献文字），再在后台运行 `kytdl watch <批次>`：
-   每篇有进展就输出一行，下载好的 AI 马上告诉你（或放到你指定的文件夹），出问题的那一篇 AI 立刻处理或问你，不用等整批结束。
-2. **AI 帮你找**：AI 用 `kytdl search "关键词"` 找文献，问你“要下载这些吗”，你同意后再 `kytdl get`。
-
-期刊论文、书籍章节、学位论文、书籍都可以求助；非期刊文献科研通要的积分通常更高，超过你同意的额度时会先问你。
-之后 AI 每次开始工作先看 `kytdl inbox`，把后台新到的结果告诉你。AI 的完整用法见 [AI_GUIDE.md](AI_GUIDE.md)。
-
-## 常用命令
-
-| 命令 | 作用 |
-|---|---|
-| `kytdl doctor` | 检查安装（Python、依赖、浏览器、数据目录） |
-| `kytdl start` / `kytdl stop` | 启动 / 停止后台服务 |
-| `kytdl status` | 服务、积分，以及需要你处理的事（`needs_user`） |
-| `kytdl check <DOI或条目ID> [--title-file <原始标题文件>]` | 只读 Crossref/PubMed 筛查，不填表、不花积分 |
-| `kytdl get <清单\|DOI\|-> [--no-wait]` | 下载一批文献（等待结果，或立刻返回批次号） |
-| `kytdl watch <批次\|id>` | 实时进展：每有变化输出一行，完成、需处理或超时后退出 |
-| `kytdl text <id>` | 导出本地 Markdown 辅助审核，保留页码和原 PDF 哈希 |
-| `kytdl zotero status` / `kytdl zotero find <DOI>` | 查看本地 API 状态、按 DOI 查个人库库存 |
-| `kytdl zotero on --confirmed` | 同意后开启库存查询和核对后自动入库；可用 `--collection` 指定分类 |
-| `kytdl inbox [--ack]` | 后台到达的结果 |
-| `kytdl confirm <批次> [--confirmed]` | 预览 / 确认超出免确认额度的积分 |
-| `kytdl open <id> [--folder]` | 用系统程序打开下载好的 PDF |
-| `kytdl ai [on\|off]` | AI 接管的状态 / 开启 / 关闭 |
-| `kytdl email <地址>` | 可选：给免费全文服务的联系邮箱（多查 Unpaywall 一个来源） |
-
-业务命令加 `--json` 输出机器可读结果；退出码 0 正常（包括结果查询显示仍在进行），1 业务错误，2 服务没运行，3 没有权限，4 需要 AI 审核或用户决定。`kytdl --version` 可离线查看版本。
-
-达到每日花费保护线时，软件通过收件箱、`status` 和 `watch` 明确交给 AI 询问用户；用户同意具体新上限后调整即可自动续办，保留原有逐篇确认设置。待审核时可先用 `kytdl text` 阅读 Markdown，有疑点再用 `kytdl pages` 看原图；转换文本不证明正文、完整性或版本正确。
-
-审核顺序是 PDF → 本地 Markdown → 软件规则 → 有疑点才交给 AI。`validate-md`、`benchmark-md`、`challenge-md` 提供离线转换、配对计时和正负样本测试，详见 AI_GUIDE.md。Markdown 是可复用的证据格式，不能仅凭格式推断审核会更快或更准确。
-
-发布科研通求助前还会强制调用 Crossref/PubMed，独立核实原始 DOI、标题及提供过的作者，防止 AI 错配或编造引用。科研通未收录时保留“再次核实存在后按权威信息填表”的兜底，支持 DOI 书籍及章节；接口故障或未命中不等于文献不存在，也不会绕过积分授权。
-
-## 数据与隐私
-
-- 服务只监听 `127.0.0.1`。数据全部在本目录的 `data/`（队列、PDF、浏览器登录信息、日志），不上传到任何地方。
-- 免费全文查询只把 DOI 发给公开书目服务（OpenAlex、Crossref、Unpaywall 等）。
-- 不保存科研通密码；登录由你在浏览器窗口里亲自完成。
-- 从旧版迁移：停掉旧版后，把旧目录的 `data/` 整个复制到本目录即可（数据格式相同）。
-
-## 安装方式评估
-
-| 方式 | 结论 |
-|---|---|
-| **git clone + install.cmd**（当前） | 采用。一步完成、可重复运行；依赖只有 4 个包；使用系统已有的 Edge/Chrome，不用下载浏览器；AI 也能独立完成。 |
-| `pip` / `uv tool install` 装成全局命令 | 暂不采用。程序把数据放在程序目录的 `data/`，装进 site-packages 会把数据放错地方；要先把数据目录移到 `%LOCALAPPDATA%`。 |
-| 免安装 ZIP（随带 Python） | 不再提供。旧版做过，包大、维护成本高；AI 场景下 clone + install.cmd 更简单。 |
-| Playwright 自带 Chromium | 仅作兜底：电脑上既没有 Chrome 也没有 Edge 时，运行 `.venv\Scripts\python.exe -m playwright install chromium`（约 200 MB）。 |
-
-## 开发
-
-目录结构：
-
+```bat
+kytdl library find "题名中的关键词"
+kytdl library find --doi "一篇论文的 DOI" --json
 ```
-WenXianTong/
-├─ kytdl.cmd / install.cmd    入口：命令行、一步安装
-├─ ablesci/                   全部代码（python -m ablesci <命令> 等同 kytdl）
-│  ├─ cli/        kytdl 命令行与本机接口客户端
-│  ├─ server/     后台服务（只监听 127.0.0.1）与各接口路由
-│  ├─ flow/       流程：队列存储、自动流程、后台监控、收件箱通知、设置与花费上限
-│  ├─ website/    科研通网页操作：登录、发布、下载、采纳/驳回规则、账户与凭据
-│  ├─ papers/     文献：免费全文、书目核对、文献检索、清单导入、Zotero
-│  └─ system/     日志、开机自启、单实例锁、Python/浏览器路径
-├─ tests/                     单元测试（只用临时数据和虚构文献）
-├─ AI_GUIDE.md                给 AI 的完整用法
-└─ data/                      运行时生成：你的队列、PDF、登录信息、日志（不进版本库）
+
+核对通过的免费全文和科研通应助 PDF 会自动复制到项目的 `data/literature/`。PDF 按发表年份分目录，年份未知的放在 `unknown/`。根目录的 **`list.csv`** 可直接用 Excel 打开，每条记录包含题名、DOI、已有的作者与期刊信息、相对路径、来源、归档时间和文件哈希。备份或迁移文献库时，把整个 `literature` 文件夹一起复制到目标安装的 `data/` 下。
+
+查询结果中的 `pdf_absolute_path` 是文件的完整路径。交付前看 `file_status`：`available` 表示文件与核对时一致，`missing` 表示文件已移走，`changed` 表示内容发生变化。关键词查询可以列出多篇候选，适合只记得部分题名时挑选。
+
+### 把以前下载的 PDF 补进库
+
+```bat
+kytdl library backfill
+kytdl library backfill --apply
 ```
+
+第一条预览历史任务中哪些 PDF 有可用的核对记录。第二条复制符合条件的文件并更新清单，原下载文件保留。重复运行会跳过已归档文件；丢失的副本可以从核对一致的原件恢复。同一 DOI 出现不同文件时，报告会列出冲突，方便你检查。
+
+### 单独使用 Zotero
+
+文献通本地库默认启用，所有 PDF 和清单只存本机。若还希望查询 Zotero 个人库或另存附件，请打开 Zotero，运行 `kytdl zotero status` 查看连接。运行 `kytdl zotero on` 预览设置，同意后执行 `kytdl zotero on --confirmed`。关闭 Zotero 后仍可正常归档和查询文献通本地库。
+
+## 需要通过科研通求助时
+
+1. 运行 `kytdl login`，由本人在浏览器中完成登录和验证码。
+2. 运行 `kytdl ai on` 阅读接管规则。同意后运行 `kytdl ai on --confirmed`。默认每篇最多自动确认 10 分，每日上限 200 分，保留 50 分。希望逐篇决定可设置 `--auto-max 0`。
+3. 网站提高悬赏或达到额度时，先看 `kytdl status` 或收件箱提示，再决定是否调整。驳回应助文件由你决定。
+
+发布前会向 Crossref 或 PubMed 独立核对原始 DOI、标题和已提供的作者。下载后会根据 PDF 检查文献身份；遇到版本、正文或书目疑点时，可查看对应条目的本地 Markdown 和 PDF 页面。更详细的核对、积分确认和异常处理见 [AI 操作指南](AI_GUIDE.md)。
+
+## 数据、许可与开发
+
+后台只监听本机回环地址。本地索引和补录可以离线使用。在线检索会向所选服务提交查询，获取缺失文献时会访问书目、全文或科研通服务。运行数据在 `data/`，其中还包含队列、登录信息和日志，已排除在 Git 版本管理之外。
+
+`kytdl.cmd` 是使用入口。代码按职责放在 `ablesci/`：`cli/` 负责命令行，`server/` 负责本机服务，`flow/` 负责队列和流程，`papers/` 负责文献检索、核对和归档，`website/` 负责网站操作，`system/` 负责运行环境。修改后运行本地测试：
 
 ```bat
 .venv\Scripts\python.exe -m unittest discover -s tests
 ```
 
-开发规则见 [AGENTS.md](AGENTS.md)。许可证：GNU AGPL-3.0（见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
+文献通是独立的第三方开源项目，与科研通官方无隶属或授权关系。请遵守著作权法、出版商许可和网站规则。项目采用 GNU AGPL-3.0。[使用声明](DISCLAIMER.md) · [许可证](LICENSE) · [第三方组件](THIRD_PARTY_NOTICES.md) · [开发规则](AGENTS.md)

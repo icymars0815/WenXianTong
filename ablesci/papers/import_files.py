@@ -87,14 +87,15 @@ def import_file(filename, binary):
     except csv.Error: dialect = csv.excel
     rows = list(csv.reader(io.StringIO(text), dialect))
     if not rows: return []
-    aliases = {"doi": "doi", "文献doi": "doi", "digitalobjectidentifier": "doi", "title": "title", "articletitle": "title", "标题": "title", "题名": "title", "authors": "authors", "author": "authors", "作者": "authors"}
+    aliases = {"doi": "doi", "文献doi": "doi", "digitalobjectidentifier": "doi", "title": "title", "articletitle": "title", "标题": "title", "题名": "title", "authors": "authors", "author": "authors", "作者": "authors",
+               "year": "year", "年份": "year", "出版年": "year", "publicationyear": "year"}
     header = [aliases.get(re.sub(r"[\s_-]", "", c).lower()) for c in rows[0]]
     records = []
     for row in rows[1:] if any(header) else rows:
         if not any(c.strip() for c in row): continue
         if any(header):
             fields = {key: row[i] for i, key in enumerate(header) if key and i < len(row)}
-            records.append(make_record(fields.get("title", ""), split_authors(fields.get("authors", "")), fields.get("doi", ""), "CSV"))
+            records.append(make_record(fields.get("title", ""), split_authors(fields.get("authors", "")), fields.get("doi", ""), "CSV", fields.get("year")))
         else:
             records.extend(parse_references("\t".join(row)))
         if len(records) > 200: raise ValueError("每次最多导入 200 篇")

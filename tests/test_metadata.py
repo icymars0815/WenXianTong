@@ -96,11 +96,13 @@ class MetadataFetchTests(unittest.TestCase):
         self.assertTrue(cached["cached"])
 
     def test_crossref_fills_missing_abstract_with_source_recorded(self):
-        crossref = {"message": {"DOI": DOI, "title": [TITLE], "abstract": "<jats:p>" + ABSTRACT + "</jats:p>"}}
+        crossref = {"message": {"DOI": DOI, "title": [TITLE], "abstract": "<jats:p>" + ABSTRACT + "</jats:p>",
+                                "container-title": ["Fictional Journal"], "published": {"date-parts": [[2025]]}}}
         with patch("ablesci.papers.metadata.get_json", side_effect=[self.raw_openalex(False), crossref]):
             record = fetch_metadata(DOI, self.temp.name)
         self.assertEqual("Crossref", record["field_sources"]["abstract"])
         self.assertEqual("OpenAlex", record["field_sources"]["authors"])
+        self.assertEqual(("Fictional Journal", 2025), (record["journal"], record["year"]))
 
     def test_mismatched_doi_is_rejected(self):
         wrong = self.raw_openalex()

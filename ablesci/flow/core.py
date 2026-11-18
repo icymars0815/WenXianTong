@@ -205,6 +205,7 @@ def compare_metadata(front, early_text, expected_doi, metadata, front_variants=N
                   metadata_status=metadata.get("status"), fetched_at=metadata.get("fetched_at", ""),
                   title_status="unverified", author_status="unverified", abstract_status="unverified",
                   reference_title=metadata.get("title", ""), reference_authors=metadata.get("authors", []),
+                  reference_year=metadata.get("year"), reference_journal=metadata.get("journal"),
                   reference_abstract=metadata.get("abstract", ""), field_sources=metadata.get("field_sources", {}),
                   errors=metadata.get("errors", []))
     if metadata.get("status") != "available" or doi_value(metadata.get("doi", "")) != doi_value(expected_doi):
@@ -491,23 +492,30 @@ class Store:
         with self.lock:
             return next((dict(i) for i in self.data["items"] if i["id"] == item_id), None)
 
-    def add(self, title="", doi="", source="import", **fields):
+    def _duplicates(self, title, doi, source, fields):
+        for item in self.data["items"]:
+            # An existing website request for this DOI belongs to the same paper for this account.
+            same_requested = source == "import" and item["source"] == "website" and bool(doi) and doi == item["doi"]
+            if source != item["source"] and not same_requested:
+                continue
+            if source != "demo" and fields.get("account_id", "default") != item.get("account_id", "default"):
+                continue
+            if fields.get("assist_url") and fields["assist_url"] == item.get("assist_url"):
+                yield item
+            elif doi and doi == item["doi"]:
+                yield item
+            elif title and normalize(title) == normalize(item["title"]) and not (doi and item["doi"] and doi != item["doi"]):
+                yield item
+
+    def import_duplicates(self, title, doi, account_id):
+        with self.lock:
+            return [dict(item) for item in self._duplicates(title, doi_value(doi), "import", {"account_id": account_id})]
+
+    def add(self, title="", doi="", source="import", *, ignored_import_ids=(), **fields):
         with self.lock:
             doi = doi_value(doi)
-            for item in self.data["items"]:
-                # An imported DOI that this account already requested on 科研通 (a published import becomes a website
-                # item) is the same paper: re-importing it must never start a second paid request (real 2026-11-09).
-                same_requested = source == "import" and item["source"] == "website" and bool(doi) and doi == item["doi"]
-                if source != item["source"] and not same_requested:
-                    continue
-                if source != "demo" and fields.get("account_id", "default") != item.get("account_id", "default"):
-                    continue
-                if fields.get("assist_url") and fields["assist_url"] == item.get("assist_url"):
-                    return item["id"]
-                if doi and doi == item["doi"]:
-                    return item["id"]
-                # Same title is a duplicate unless both sides carry different DOIs (e.g. a paper and its correction).
-                if title and normalize(title) == normalize(item["title"]) and not (doi and item["doi"] and doi != item["doi"]):
+            for item in self._duplicates(title, doi, source, fields):
+                if source != "import" or item["id"] not in ignored_import_ids:
                     return item["id"]
             item = dict(id=uuid.uuid4().hex[:12], title=title.strip()[:1000], doi=doi,
                         source=source, status="ready", created=now(), verification=None)
@@ -517,10 +525,19 @@ class Store:
             return item["id"]
 
     def update(self, item_id, **fields):
+        from ablesci.papers import local_library
         with self.lock:
             for item in self.data["items"]:
                 if item["id"] == item_id:
+                    track = not local_library.TRACKED_FIELDS.isdisjoint(fields)
+                    previous = local_library.tracking_key(item) if track else None
                     item.update(fields, updated=now())
+                    if track:
+                        current = local_library.tracking_key(item)
+                        if current is not None and current != previous:
+                            item["library_archive_pending"] = True
+                        elif current is None:
+                            item.pop("library_archive_pending", None)
                     self.save()
                     return
             raise ValueError("未找到任务")

@@ -128,20 +128,25 @@ class SchedulerTests(unittest.TestCase):
         self.add([awaiting(), local("p"), local("q", created="2026-10-19T10:01:00")])
         self.store.update_preferences(pipeline_enabled=True)
         release = threading.Event()
+        started = threading.Event()
         entered = []
 
         def slow(doi, dest, email="", **kwargs):
             entered.append(doi)
+            started.set()
             release.wait(5)
             return dict(status="failed", attempts=[])
         with patch("ablesci.papers.oa_fetch.fetch_open_access", slow):
             self.pipeline.tick(NOW)
             self.pipeline.tick(NOW)
             self.pipeline.tick(NOW)
-            self.assertEqual(["10.1234/p"], entered)
-            self.assertEqual("p", self.pipeline.oa_running)
-            release.set()
-            self.pipeline.oa_thread.join(5)
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertEqual(["10.1234/p"], entered)
+                self.assertEqual("p", self.pipeline.oa_running)
+            finally:
+                release.set()
+                self.pipeline.oa_thread.join(5)
         self.assertEqual("failed", self.store.get("p")["oa_check"]["status"])
 
     def test_site_steps_still_proceed_when_oa_running(self):

@@ -64,7 +64,8 @@ class Client:
                 return json.load(response)
         except HTTPError as exc:
             try:
-                info = json.loads(exc.read())
+                with exc:
+                    info = json.loads(exc.read())
             except ValueError:
                 info = {}
             raise ApiError(info.get("error", "Local request failed"), exc.code, info.get("reason", "")) from None

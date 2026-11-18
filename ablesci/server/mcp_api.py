@@ -426,7 +426,8 @@ class McpApi:
             verification=dict({k: v.get(k) for k in ("status", "reason", "title_score", "primary_dois", "pages", "title_text_order", "title_critical_tokens", "document_kind", "review_blockers", "version_marker", "verified_from", "markdown_path", "manifest_path", "markdown_sha256")},
                               bibliography={k: b.get(k) for k in ("status", "sources", "title_status", "author_status", "abstract_status", "abstract_score", "matched_authors", "missing_authors")}),
             retraction=dict(retracted=retraction.get("retracted"), updates=(retraction.get("updates") or [])[:5], source=retraction.get("source")),
-            version=check.get("version") or (item.get("ai_verification") or {}).get("document_version") or "", via="oa" if item.get("done_via") == "oa" else ("website" if item.get("source") == "website" else ""),
+            version=item.get("archive_version") or check.get("version") or (item.get("ai_verification") or {}).get("document_version") or "",
+            via=item.get("done_via") or ("website" if item.get("source") == "website" else ""),
             external_assist=item.get("external_assist") or [])
 
     def do_text(self, body):
@@ -510,15 +511,18 @@ class McpApi:
         doi = doi_value(body.get("doi", ""))
         if not doi:
             raise ValueError("DOI 格式不正确")
-        active = self.accounts.active_id
-        item = next((i for i in self.store.snapshot()["items"] if i.get("source") == "import" and i.get("doi") == doi and i.get("account_id", "default") == active), None)
+        record = dict(doi=doi, title="", format="oa", authors=[])
+        result = intake.local_results(self.store, [record])[0] or intake.queue_record(self.store, record, self.accounts.active_id)
+        if result.get("status") == "done":
+            return dict(ok=True, started=False, **result)
+        item_id = result["id"]
+        item = self.store.get(item_id)
         if item and item.get("pdf"):
             return dict(started=False, reason="already_downloaded", id=item["id"])
         if item and (item.get("oa_check") or {}).get("status") == "downloaded":
             return dict(started=False, reason="already_downloaded", id=item["id"])
-        if item and stage_of(item) != "queued":
+        if item and (item.get("source") != "import" or stage_of(item) != "queued"):
             return dict(started=False, reason="already_in_request_flow", id=item["id"])
-        item_id = item["id"] if item else self.store.add("", doi, account_id=active, import_format="oa", request_confirmed=False)
         if (self.store.root / "oa" / (item_id + ".pdf")).exists():
             return dict(started=False, reason="target_exists", id=item_id)
         self.pipeline.oa_start(item_id)

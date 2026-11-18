@@ -474,3 +474,5 @@ class Monitor:
                 self.notifier.reset(iid, "needs_human")
             if item.get("done_via") == "oa" and status == "downloaded":
                 self.notifier.notify("oa_ok", iid, "免费全文已下载", title + "已下载并核对免费全文。")
+            elif stage == "done" and item.get("done_via") == "local_library" and item.get("pdf"):
+                self.notifier.notify("download_ok", iid, "已取得本地归档", title + "已取得核对通过的本地归档 PDF。")

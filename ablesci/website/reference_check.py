@@ -72,7 +72,7 @@ def pubmed(doi, get=None):
                 pmid=ids[0])
 
 
-def _author_matches(cited, registered):
+def author_matches(cited, registered):
     cited = re.sub(r"\bet\s+al\b.*", "", cited, flags=re.I)
     a, b = normalize_author(cited).split(), normalize_author(registered).split()
     return bool(a and b and any(len(t) > 1 and t in b for t in a) and all(
@@ -125,7 +125,7 @@ def verify(doi, expected_title, get=None, *, authors=(), allow_doi_only=False):
                 issues.append("登记的标题与原始引用不符：" + record["title"][:100])
             if authors:
                 known = record.get("authors") or record.get("editors") or []
-                missing = [a for a in authors if not any(_author_matches(a, b) for b in known)]
+                missing = [a for a in authors if not any(author_matches(a, b) for b in known)]
                 if missing:
                     issues.append("引用作者未能与登记记录对应：" + "、".join(missing[:3]))
             out["checks"].append(dict(source=name, state="mismatch" if issues else "match", doi=record["doi"], title=record["title"][:2000]))
