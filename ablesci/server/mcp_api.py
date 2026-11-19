@@ -240,7 +240,8 @@ class McpApi:
         takeover = app_settings.ai_takeover(prefs, active)
         if takeover:   # the AI flow already covers these; only real blockers and optional extras remain
             setup = [dict(s, optional=True) if s["kind"] == "oa_contact_email" else s for s in setup if s["kind"] not in app_settings.AI_HIDDEN_SETUP]
-        return dict(items=rows[:40], account=account, setup=setup, points=self.points(), gate=blocked, ai_takeover=takeover,
+        return dict(items=rows[:40], account=account, setup=setup, points=self.points(),
+                    gate=account_publish_gate(snap, active), ai_takeover=takeover,
                     note="静默模式：AI 驱动期间不弹窗；以上内容请转告用户或按 next 处理")
 
     def do_zotero_settings(self, body):
