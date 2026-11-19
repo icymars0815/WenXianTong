@@ -3,15 +3,18 @@ import json
 import tempfile
 import threading
 import unittest
-from datetime import datetime
-from unittest.mock import MagicMock
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from ablesci.website import publish_policy as pp
 from ablesci.website.accounts import Accounts
 from ablesci.server.app import make_server
+from ablesci.server.api_items import route_item_reset_publish
 from ablesci.website.browser_agent import BASE, BrowserAgent
+from ablesci.flow import settings
 from ablesci.flow.core import Store
 from ablesci.flow.pipeline import stage_of, next_step
 from ablesci.website.rejection_policy import (REJECTION_RULES_VERSION, manual_reason, reject_rules, rejection_decision, user_doi)
@@ -45,6 +48,38 @@ class PublishSuccessTests(PublishBase):
         self.assertIsNone(self.run_publish(item_id))
         self.assertEqual(1, direct.clicks)
         self.assertEqual("confirmed", self.store.get(item_id)["publish_action"]["status"])
+
+    def test_quick_tip_rechecks_newly_known_answer_without_spending(self):
+        item_id = self.item()
+        self.script(response=None)
+        direct = El("直接提交")
+
+        def show_tip():
+            self.store.add("Recently arrived fictional answer", "10.1234/arrived", "website", owned=True,
+                           assist_url=DETAIL + "A", website_status="待确认")
+            self.page.layers.append(El("快捷提示：确认直接提交？", buttons=[direct]))
+
+        self.page.submit.on_click = show_tip
+        self.assertIn("已收到的应助", self.run_publish(item_id))
+        self.assertEqual(0, direct.clicks)
+        self.assertEqual("queued", stage_of(self.store.get(item_id)))
+        self.assertIsNone(self.store.get(item_id).get("publish_action"))
+
+    def test_final_submit_rechecks_answer_arrival_after_filling_reward(self):
+        item_id = self.item()
+        self.script(response=dict(code=0))
+        reward_box = self.page.el["#Assist-point"]
+        original_fill = reward_box.fill
+
+        def fill_reward(value):
+            original_fill(value)
+            self.store.add("Recently arrived fictional answer", "10.1234/arrived", "website", owned=True,
+                           assist_url=DETAIL + "A", website_status="待确认")
+
+        reward_box.fill = fill_reward
+        self.assertIn("已收到的应助", self.run_publish(item_id))
+        self.assertEqual(0, self.page.submit.clicks)
+        self.assertIsNone(self.store.get(item_id).get("publish_action"))
 
     def test_quick_tip_never_reached_when_a_check_fails(self):
         item_id = self.item()
@@ -82,15 +117,192 @@ class PublishPointsTests(PublishBase):
         self.assertIsNone(self.run_publish(item_id))
         self.assertEqual(580, self.points())
 
-    def test_live_balance_below_projected_500_stops_before_publishing(self):
+    def fake_sync(self, balance=580, urls=(DETAIL,), state="求助中", *, paginated=False, unreadable=False):
+        from ablesci.website.agent_account import ASSIST_PAGINATION
+        page = MagicMock()
+        page.locator.side_effect = {
+            "body": El(f"当前拥有 {balance} 积分"),
+            "table": MagicMock(),
+            "table tr": MagicMock(),
+            ASSIST_PAGINATION: MagicMock(),
+        }.__getitem__
+        page.locator(ASSIST_PAGINATION).all.return_value = [MagicMock(is_visible=lambda: True)] if paginated else []
+        rows = []
+        for url in urls:
+            row = MagicMock()
+            link = row.locator.return_value
+            link.count.return_value = 1
+            link.first.inner_text.return_value = TITLE
+            link.first.get_attribute.return_value = url
+            link.last.inner_text.return_value = state
+            rows.append(row)
+        if unreadable:
+            row = MagicMock()
+            row.locator.side_effect = lambda selector: MagicMock(count=lambda: int(selector == "td"))
+            row.inner_text.return_value = "列表加载中"
+            rows.append(row)
+        page.locator("table tr").all.return_value = rows
+        self.agent.page = page
+        self.agent.sync(None)
+        self.agent.page = self.page
+
+    def account(self):
+        return self.store.snapshot()["account_metrics"]["default"]
+
+    def test_daily_cap_counts_pending_and_recovered_publication_once(self):
+        self.store.update_preferences(**settings.smart_on({}, "default", dict(settings.DEFAULTS, daily_cap=30)))
+        item_id = self.item(request_reward=20, request_confirmed=True)
+        self.page.el["body"] = El("您当前有 600 积分")
+        self.script(response=dict(code=0), nav=None)
+        self.assertIn("未确认", self.run_publish(item_id))
+        self.assertEqual((0, 20), (settings.spent_today(self.account()), settings.pending_today(self.account())))
+        self.assertIn("20 积分待核实", settings.cap_block(self.store.snapshot()["preferences"], self.account(), 20))
+
+        # Re-open the persisted queue, as after a restart, before confirming by sync.
+        self.store = self.agent.store = Store(self.temp.name)
+        self.fake_sync()
+        self.fake_sync()
+        item = self.store.get(item_id)
+        self.assertEqual(("confirmed", DETAIL, 20), (item["publish_action"]["status"], item["assist_url"], item["request_reward"]))
+        self.assertEqual(1, len(self.store.snapshot()["items"]))
+        self.assertEqual((20, 0, 580), (settings.spent_today(self.account()), settings.pending_today(self.account()), self.points()))
+
+        next_title = "Fictional beige estuary algae marker beta"
+        next_doi = "10.1234/offline-ledger-b"
+        second_id = self.item(next_title, next_doi, request_reward=20, request_confirmed=True, metadata_ref={"title": next_title})
+        self.page = self.agent.page = FakePage(body="您当前有 580 积分")
+        self.script(text=lookup_text(title=next_title, doi=next_doi), form_title=next_title, form_doi=next_doi, response=dict(code=0))
+        self.assertIn("每日上限 30", self.run_publish(second_id))
+        self.assertEqual(0, self.page.submit.clicks)
+
+    def test_commit_before_event_and_repeated_sync_do_not_double_count(self):
+        item_id = self.item(request_reward=20)
+        self.page.el["body"] = El("您当前有 600 积分")
+        self.script(response=dict(code=0))
+        with patch.object(self.store, "event", side_effect=OSError("interrupted before success event")):
+            with self.assertRaises(OSError):
+                self.run_publish(item_id)
+        self.store = self.agent.store = Store(self.temp.name)
+        self.assertEqual("confirmed", self.store.get(item_id)["publish_action"]["status"])
+        self.assertEqual((20, 0, 580), (settings.spent_today(self.account()), settings.pending_today(self.account()), self.points()))
+        self.fake_sync()
+        self.assertEqual((20, 0, 580), (settings.spent_today(self.account()), settings.pending_today(self.account()), self.points()))
+
+    def test_cross_day_sync_uses_attempt_date_for_new_and_legacy_actions(self):
+        yesterday = datetime.now().astimezone() - timedelta(days=1)
+        stamp = yesterday.isoformat(timespec="seconds")
+        item_id = self.item(request_reward=20)
+        self.page.el["body"] = El("您当前有 600 积分")
+        self.script(response=dict(code=0), nav=None)
+        with patch("ablesci.website.agent_publish.now", return_value=stamp):
+            self.assertIn("未确认", self.run_publish(item_id))
+        self.assertEqual(20, settings.pending_today(self.account(), yesterday))
+        self.assertEqual(0, settings.pending_today(self.account()))
+        self.fake_sync()
+        self.assertEqual(20, settings.spent_today(self.account(), yesterday))
+        self.assertEqual(0, settings.spent_today(self.account()))
+
+        # A pre-upgrade record has the amount and time on the action, but no reservation.
+        self.store.update(item_id, source="import", assist_url="", publish_action=dict(status="attempted", point=20, time=stamp))
+        self.store.update_account(account_id="default", spend_log={})
+        self.store = self.agent.store = Store(self.temp.name)
+        self.assertEqual("uncertain", self.store.get(item_id)["publish_action"]["status"])
+        self.assertEqual(20, settings.pending_today(self.account(), yesterday))
+        self.fake_sync()
+        self.fake_sync()
+        self.assertEqual(20, settings.spent_today(self.account(), yesterday))
+        self.assertEqual(0, settings.spent_today(self.account()))
+
+    def test_user_verified_absence_releases_pending_publication(self):
+        item_id = self.item(request_reward=20)
+        self.script(response=None)
+        self.assertIn("未确认", self.run_publish(item_id))
+        self.assertEqual(20, settings.pending_today(self.account()))
+        context = SimpleNamespace(store=self.store, accounts=self.agent.accounts, agent=MagicMock())
+        route_item_reset_publish(context, None, {"id": item_id, "confirmed": True}, "/api/item/reset-publish", None)
+        self.assertEqual((0, 0), (settings.spent_today(self.account()), settings.pending_today(self.account())))
+        self.assertIsNone(self.store.get(item_id)["publish_action"])
+
+    def test_legacy_confirmed_amount_is_not_counted_again(self):
+        item_id = self.item(request_reward=20, publish_action=dict(status="confirmed", point=20, time=datetime.now().astimezone().isoformat()))
+        settings.record_spend(self.store, "default", 20)
+        self.store = self.agent.store = Store(self.temp.name)
+        self.fake_sync()
+        self.assertEqual(DETAIL, self.store.get(item_id)["assist_url"])
+        self.assertEqual((20, 0), (settings.spent_today(self.account()), settings.pending_today(self.account())))
+
+    def test_legacy_missing_attempt_time_does_not_invent_spending(self):
+        item_id = self.item(request_reward=10, publish_action=dict(status="uncertain", point=20))
+        self.store = self.agent.store = Store(self.temp.name)
+        self.fake_sync()
+        self.assertEqual(DETAIL, self.store.get(item_id)["assist_url"])
+        self.assertEqual((0, 0), (settings.spent_today(self.account()), settings.pending_today(self.account())))
+        self.assertIn("未尝试过", self.run_publish(item_id))
+
+    def test_balances_account_for_concurrent_reservations_and_stale_refresh(self):
+        self.store.update_preferences(publish_reserve_points=50)
+        self.store.update_account(account_id="default", points=61)
+        item_id = self.item(request_reward=10)
+        revision = settings.points_revision(self.store, "default")
+        self.agent.reserve_publication(item_id, "default", 10, "5天", {}, 61)
+        key = "highspeed:other"
+        blocked = self.store.mutate(lambda data: settings.balance_reserve_block(data, "default", key, 2, balance=61))
+        self.assertIn("低于保留的 50 积分", blocked)
+        self.agent.complete_publication(item_id, DETAIL, "default")
+        self.assertEqual((51, "estimated"), (self.points(), self.account()["points_source"]))
+        self.assertFalse(settings.refresh_points(self.store, "default", 61, revision))
+        self.assertEqual(51, self.points())
+
+    def test_sync_skips_bound_site_id_but_can_match_unique_new_row(self):
+        item_id = self.item(request_reward=20)
+        self.script(response=None)
+        self.assertIn("未确认", self.run_publish(item_id))
+        known = self.store.add(TITLE, "", "website", account_id="default", assist_url=DETAIL + "#detail", owned=True)
+        self.fake_sync()
+        self.assertEqual("uncertain", self.store.get(item_id)["publish_action"]["status"])
+        self.assertEqual("求助中", self.store.get(known)["website_status"])
+        self.assertEqual((0, 20), (settings.spent_today(self.account()), settings.pending_today(self.account())))
+        new_url = DETAIL + "NEXT"
+        self.fake_sync(urls=(DETAIL, new_url))
+        self.assertEqual(new_url, self.store.get(item_id)["assist_url"])
+        self.assertEqual((20, 0), (settings.spent_today(self.account()), settings.pending_today(self.account())))
+
+    def test_sync_does_not_reconcile_two_unbound_site_rows_with_same_title(self):
+        item_id = self.item(request_reward=20)
+        self.script(response=None)
+        self.assertIn("未确认", self.run_publish(item_id))
+        urls = (DETAIL, DETAIL + "NEXT")
+        self.fake_sync(urls=urls)
+        self.fake_sync(urls=urls)
+        self.assertEqual("uncertain", self.store.get(item_id)["publish_action"]["status"])
+        self.assertEqual((0, 20, 3), (settings.spent_today(self.account()), settings.pending_today(self.account()), len(self.store.snapshot()["items"])))
+
+    def test_sync_does_not_choose_between_same_title_local_attempts(self):
+        item_id = self.item(request_reward=20)
+        self.script(response=None)
+        self.assertIn("未确认", self.run_publish(item_id))
+        other = self.item(doi="10.1234/another-item", publish_action=dict(status="uncertain", point=30,
+                          time=datetime.now().astimezone().isoformat()))
+        self.fake_sync()
+        for item in (item_id, other):
+            self.assertEqual("uncertain", self.store.get(item)["publish_action"]["status"])
+        self.assertEqual((0, 20), (settings.spent_today(self.account()), settings.pending_today(self.account())))
+
+    def test_live_balance_can_cross_500_when_no_answer_needs_processing(self):
         self.store.update_account(account_id="default", points=600)
         self.page.el["body"] = El("您当前有 505 积分")
+        self.store.add("Another account answer", "10.1234/foreign", "website", owned=True, account_id="foreign",
+                       assist_url=DETAIL + "F", website_status="待确认")
+        self.store.add("Waiting request one", "10.1234/wait1", "website", owned=True,
+                       assist_url=DETAIL + "W1", website_status="求助中")
+        self.store.add("Waiting request two", "10.1234/wait2", "website", owned=True,
+                       assist_url=DETAIL + "W2", website_status="求助中")
         item_id = self.item(request_reward=10)
         self.script(response=dict(code=0, data=dict(url=DETAIL)))
-        self.assertIn("低于 500", self.run_publish(item_id))
-        self.assertEqual(505, self.points())
-        self.assertEqual(0, self.page.submit.clicks)
-        self.assertEqual("queued", stage_of(self.store.get(item_id)))
+        self.assertIsNone(self.run_publish(item_id))
+        self.assertEqual(495, self.points())
+        self.assertEqual(1, self.page.submit.clicks)
+        self.assertEqual("submitted", stage_of(self.store.get(item_id)))
 
     def test_site_gate_message_pauses_without_attention(self):
         self.store.update_preferences(pipeline_enabled=True)
@@ -101,11 +313,120 @@ class PublishPointsTests(PublishBase):
         self.assertEqual("queued", stage_of(after))
         self.assertNotEqual("attention", after["status"])
         self.assertFalse(after.get("publish_blocked"))
-        self.assertTrue(self.store.snapshot()["account_metrics"]["default"].get("site_gate"))
-        self.assertIsNone(self.points())
+        self.assertTrue(self.account().get("site_gate"))
+        self.assertFalse(self.account()["site_gate_ack_required"])
+        self.assertEqual(100, self.points())
+        self.assertEqual((0, 0), (settings.spent_today(self.account()), settings.pending_today(self.account())))
         self.assertTrue(self.store.snapshot()["preferences"]["pipeline_enabled"])
+        with patch.object(self.agent, "goto", side_effect=TimeoutError("offline sync failed")):
+            with self.assertRaises(TimeoutError):
+                self.agent.sync(None)
+        self.assertIn("已收到的应助", self.run_publish(item_id))
+        self.assertEqual(1, self.page.submit.clicks)
+
+        self.fake_sync(balance=100, urls=(DETAIL + "A",), state="待确认")
+        answer = next(row for row in self.store.snapshot()["items"] if row.get("assist_url") == DETAIL + "A")
+        self.assertIn("已收到的应助", self.run_publish(item_id))
+        self.assertEqual(1, self.page.submit.clicks)
+        self.store.update(answer["id"], adopt_action={"status": "confirmed"})
+        self.script(response=dict(code=0, data=dict(url=DETAIL)))
+        self.assertIsNone(self.run_publish(item_id))
+        self.assertEqual((2, 80, 20), (self.page.submit.clicks, self.points(), settings.spent_today(self.account())))
+
+    def test_partial_or_unrecognizable_sync_keeps_explicit_site_gate(self):
+        item_id = self.item()
+        message = "您有未处理的应助，请先处理"
+        self.script(response=dict(code=1, msg=message), nav=None)
+        self.assertIn("已暂停发布", self.run_publish(item_id))
+        for params, expected in (({"paginated": True}, "有分页"), ({"unreadable": True}, "未能识别完整")):
+            with self.subTest(params=params):
+                self.fake_sync(balance=100, urls=(DETAIL + "A",), **params)
+                self.assertIn(expected, self.run_publish(item_id))
+                self.assertEqual(1, self.page.submit.clicks)
+        self.fake_sync(balance=100, urls=(DETAIL + "A",))
+        self.script(response=dict(code=0, data=dict(url=DETAIL)))
+        self.assertIsNone(self.run_publish(item_id))
+        self.assertEqual(2, self.page.submit.clicks)
+
+    def test_code1_and_code2_acknowledge_only_the_gate_notice(self):
+        for code, message, text in (
+            (1, "您有已应助的求助未处理，请先处理后再求助", "您有已应助的求助未处理，请先处理后再求助"),
+            (2, "需要确认", "请先处理应助，处理后才能继续发布求助"),
+        ):
+            with self.subTest(code=code):
+                self.store.update_account("default", site_gate=None)
+                self.page = self.agent.page = FakePage()
+                item_id = self.item(f"Fictional gate prompt paper {code}", f"10.1234/gate-{code}", request_reward=10,
+                                    metadata_ref={"title": f"Fictional gate prompt paper {code}"})
+                title, doi = self.store.get(item_id)["title"], self.store.get(item_id)["doi"]
+                self.script(text=lookup_text(title=title, doi=doi), form_title=title, form_doi=doi,
+                            response=dict(code=code, msg=message), nav=None)
+                ack = El("我知道了")
+                unrelated = El("仍然提交")
+                gate_layer = El(text, buttons=[ack])
+                def show_gate():
+                    self.page.layers.extend([El("其他提示", buttons=[unrelated]), gate_layer])
+
+                original = self.agent.handle_confirm_prompt
+
+                def show_after_code2(*args):
+                    show_gate()
+                    return original(*args)
+
+                if code == 1:
+                    self.page.submit.on_click = show_gate
+                with patch.object(self.agent, "handle_confirm_prompt", side_effect=show_after_code2) as prompt:
+                    self.assertIn("已暂停发布", self.run_publish(item_id))
+                    self.assertEqual(code == 2, prompt.called)
+                self.assertFalse(self.account()["site_gate_ack_required"])
+                self.assertEqual((1, 1, 0), (self.page.submit.clicks, ack.clicks, unrelated.clicks))
+                self.assertIsNone(self.store.get(item_id).get("publish_action"))
+                self.assertEqual((0, 0), (settings.spent_today(self.account()), settings.pending_today(self.account())))
+
+    def test_gate_does_not_click_ambiguous_or_submit_controls(self):
+        for labels in (("确定", "确定"), ("仍然提交",), ("确定", "仍然提交")):
+            with self.subTest(labels=labels):
+                self.store.update_account("default", site_gate=None)
+                self.page = self.agent.page = FakePage()
+                item_id = self.item(request_reward=10)
+                buttons = [El(label) for label in labels]
+                text = "您有未处理的应助，请先处理"
+                self.script(response=dict(code=1, msg=text), nav=None)
+                self.page.submit.on_click = lambda: self.page.layers.append(El(text, buttons=buttons))
+                self.assertIn("已暂停发布", self.run_publish(item_id))
+                self.assertEqual([0] * len(labels), [button.clicks for button in buttons])
+                self.assertTrue(self.account()["site_gate_ack_required"])
+                self.assertIsNone(self.store.get(item_id).get("publish_action"))
+
+    def test_native_gate_alert_is_acknowledged_and_native_confirmation_is_not(self):
+        text = "您有未处理的应助，请先处理"
+        for kind in ("alert", "confirm"):
+            with self.subTest(kind=kind):
+                self.store.update_account("default", site_gate=None)
+                self.page = self.agent.page = FakePage()
+                item_id = self.item(request_reward=10)
+                self.script(response=None, nav=None)
+                dialog = MagicMock(type=kind, message=text)
+                self.page.submit.on_click = lambda: self.page.emit("dialog", dialog)
+                error = self.run_publish(item_id)
+                if kind == "alert":
+                    dialog.accept.assert_called_once_with()
+                    dialog.dismiss.assert_not_called()
+                    self.assertIn("已暂停发布", error)
+                    self.assertIsNone(self.store.get(item_id).get("publish_action"))
+                    self.assertEqual(0, settings.pending_today(self.account()))
+                else:
+                    dialog.accept.assert_not_called()
+                    dialog.dismiss.assert_called_once_with()
+                    self.assertIn("发布结果未确认", error)
+                    self.assertEqual("uncertain", self.store.get(item_id)["publish_action"]["status"])
+                    self.assertEqual(10, settings.pending_today(self.account()))
 
     def test_classification(self):
+        self.assertTrue(pp.is_publish_gate_notice("请先处理应助，处理后才能继续发布求助"))
+        self.assertFalse(pp.is_publish_gate_notice("您有未处理的应助，是否继续发布求助"))
+        self.assertFalse(pp.is_publish_gate_notice("您有未处理的应助，请提高悬赏后仍然提交"))
+        self.assertFalse(pp.is_publish_gate_notice("没有未处理的应助，请继续发布求助"))
         found = pp.classify_failure("存在未处理的应助，请先处理")
         self.assertEqual(("gate", False), (found["kind"], found["pause"]))
 
@@ -219,6 +540,27 @@ class RewardRaiseTests(PublishBase):
         self.assertEqual(1, again.clicks)
         self.assertEqual(30, self.store.get(item_id)["publish_action"]["point"])
         self.assertEqual("confirmed", self.store.get(item_id)["publish_action"]["status"])
+        account = self.store.snapshot()["account_metrics"]["default"]
+        self.assertEqual((30, 0), (settings.spent_today(account), settings.pending_today(account)))
+
+    def test_code2_raise_rechecks_new_answer_before_any_confirm_click(self):
+        self.store.update_preferences(publish_raise_mode="auto", publish_raise_rules=pp.RAISE_RULES_TEXT, publish_raise_max=50)
+        item_id = self.item()
+        self.script(response=None)
+        again = self.prompt()
+        previous_click = self.page.submit.on_click
+
+        def show_raise_and_receive_answer():
+            previous_click()
+            self.store.add("Arrived before price confirmation", "10.1234/new-answer", "website", owned=True,
+                           assist_url=DETAIL + "B", website_status="待确认")
+
+        self.page.submit.on_click = show_raise_and_receive_answer
+        self.assertIn("已收到的应助", self.run_publish(item_id))
+        self.assertEqual((1, 0), (self.page.submit.clicks, again.clicks))
+        self.assertIsNone(self.store.get(item_id).get("publish_action"))
+        account = self.store.snapshot()["account_metrics"]["default"]
+        self.assertEqual((0, 0), (settings.spent_today(account), settings.pending_today(account)))
 
     def test_code2_raise_over_cap_stops(self):
         self.store.update_preferences(publish_raise_mode="auto", publish_raise_rules=pp.RAISE_RULES_TEXT, publish_raise_max=20)
@@ -229,6 +571,8 @@ class RewardRaiseTests(PublishBase):
         self.assertEqual(0, again.clicks)
         after = self.assertStopped(item_id, "min_reward_raised", clicked=1)
         self.assertIsNone(after.get("publish_action"))
+        account = self.store.snapshot()["account_metrics"]["default"]
+        self.assertEqual((0, 0), (settings.spent_today(account), settings.pending_today(account)))
 
     def test_code2_raise_asks_by_default(self):
         item_id = self.item()

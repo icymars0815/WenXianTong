@@ -259,21 +259,27 @@ class BrowserAgent(AccountMixin, DownloadMixin, DecisionMixin, LayersMixin, Publ
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
         self.page.set_default_timeout(12000)
 
-    def open_page(self, url, timeout=45000):
+    def open_page(self, url, timeout=45000, *, page=None):
         """page.goto with a plain-language message when the site does not answer in time."""
+        if page is None:
+            page = self.page
         try:
-            self.page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+            page.goto(url, wait_until="domcontentloaded", timeout=timeout)
         except Exception as exc:
             if any(c.__name__ == "TimeoutError" for c in type(exc).__mro__):
                 raise TransientError(OPEN_TIMEOUT_TEXT) from exc
             raise
 
+    def goto_page(self, page, path):
+        """Navigate an existing page without creating or replacing the browser context."""
+        with self.throttled():
+            self.open_page(urljoin(BASE, path), page=page)
+        if "/site/login" in page.url:
+            raise SessionExpired("账户登录状态已失效，请重新登录。后台操作不会自动弹出窗口")
+
     def goto(self, path, interactive=False):
         self.ensure(interactive=interactive)
-        with self.throttled():
-            self.open_page(urljoin(BASE, path))
-        if "/site/login" in self.page.url:
-            raise SessionExpired("账户登录状态已失效，请重新登录。后台操作不会自动弹出窗口")
+        self.goto_page(self.page, path)
 
     def export_state(self, _=None):
         """Runs on THIS agent's thread: the session's cookies/storage as an in-memory dict (never written to disk)."""

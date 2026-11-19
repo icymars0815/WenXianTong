@@ -1,15 +1,24 @@
 """Line selection, original filenames, no double highspeed, failure messages, title fill, CORE key handling. All mocked."""
+from contextlib import nullcontext
 import json
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from urllib.request import Request, urlopen
 
 from ablesci.website import download_lines as dl
+from ablesci.cli.kytdl import cmd_result, cmd_retry
 from ablesci.server.app import make_server
+from ablesci.server.api_items import route_browser
+from ablesci.server.mcp_api import McpApi
+from ablesci.flow import settings
 from ablesci.flow.core import Store
+from ablesci.website.browser_agent import RetryScheduled, SessionExpired
+from ablesci.website.download_worker import DownloadWorker
 from ablesci.website.download_policy import RULES_VERSION, validate_download_settings, download_settings
 from ablesci.flow.pipeline import Pipeline, stage_of
 from ablesci.website.accounts import Accounts
@@ -108,6 +117,356 @@ class SelectLineTests(unittest.TestCase):
         self.assertLessEqual(len(dl.safe_filename("a" * 400 + ".pdf")), 150)
 
 
+class HighspeedSpendingTests(hp.DownloadHarness, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.prefs(smart_mode=True, smart_rules=settings.SMART_RULES, smart_config=dict(reserve=50, daily_cap=10),
+                   download_highspeed="force", download_highspeed_chosen=True, rules_version=RULES_VERSION)
+        self.store.update_account("default", points=100)
+        self.outcomes = ["complete"]
+
+    def spend(self, when=None):
+        account = self.store.snapshot()["account_metrics"]["default"]
+        return settings.spent_today(account, when), settings.pending_today(account, when)
+
+    def change_entry(self, *, missing=False, fail=None):
+        original = self.agent.page.locator.side_effect
+
+        def locator(selector, **kwargs):
+            button = original(selector, **kwargs)
+            if selector == "#download-highspeed-direct":
+                if missing:
+                    button.count.return_value = 0
+                if fail:
+                    button.click.side_effect = fail
+            return button
+
+        self.agent.page.locator.side_effect = locator
+        self.addCleanup(setattr, self.agent.page.locator, "side_effect", original)
+        return original
+
+    def assert_no_payment_attempt(self):
+        self.assertEqual([], self.clicked)
+        item = self.store.get(self.item)
+        self.assertFalse(item.get("highspeed_paid"))
+        self.assertFalse(item.get("highspeed_clicks"))
+        self.assertFalse(item.get("highspeed_payment"))
+
+    def test_force_and_smart_protect_the_reserve(self):
+        self.store.update_account("default", points=51)
+        for mode in ("force", "smart"):
+            with self.subTest(mode=mode):
+                self.prefs(download_highspeed=mode)
+                self.outcomes = ["stalled"] * 3 if mode == "smart" else []
+                _, error = self.run_download()
+                self.assertIn("保留", error)
+                self.assert_no_payment_attempt()
+                self.assertEqual((0, 0), self.spend())
+
+    def test_exact_reserve_and_zero_reserve_allow_a_confirmed_charge(self):
+        self.store.update_account("default", points=52)
+        _, error = self.run_download()
+        self.assertIsNone(error)
+        self.assertEqual((2, 0), self.spend())
+        self.store.update(self.item, highspeed_paid=[])
+        self.prefs(smart_config=dict(reserve=0, daily_cap=10))
+        self.store.update_account("default", points=2)
+        self.outcomes = ["complete"]
+        _, error = self.run_download()
+        self.assertIsNone(error)
+        self.assertEqual((4, 0), self.spend())
+        self.assertEqual("confirmed", self.store.get(self.item)["highspeed_paid"][0]["status"])
+
+    def test_unknown_live_balance_cannot_use_fresh_or_stale_stored_balance(self):
+        self.agent.read_points = MagicMock(return_value=None)
+        for age in (1, 30):
+            with self.subTest(minutes_since_sync=age):
+                synced = datetime.now().astimezone() - timedelta(minutes=age)
+                self.store.update_account("default", points=950, last_sync_time=synced.isoformat())
+                _, error = self.run_download()
+                self.assertIn("无法核实当前积分余额", error)
+                self.assert_no_payment_attempt()
+                self.assertEqual((0, 0), self.spend())
+
+    def test_elapsed_attempt_balance_needs_a_fresh_read(self):
+        self.agent.HIGHSPEED_BALANCE_MAX_AGE = 0
+        self.agent.limiter = None
+        self.agent.context.new_page.return_value.url = hp.BASE + "/my/assist-my-set"
+        self.agent.read_points = MagicMock(side_effect=[100, None])
+        download_page = self.agent.page
+        _, error = self.run_download()
+        self.assertIn("无法核实当前积分余额", error)
+        self.assert_no_payment_attempt()
+        self.agent.context.new_page.return_value.close.assert_called_once_with()
+        self.assertIs(download_page, self.agent.page)
+
+    def test_fresh_balance_after_long_wait_applies_the_reserve(self):
+        self.agent.HIGHSPEED_BALANCE_MAX_AGE = 0
+        self.agent.limiter = None
+        self.agent.context.new_page.return_value.url = hp.BASE + "/my/assist-my-set"
+        self.agent.read_points = MagicMock(side_effect=[100, 51])
+        _, error = self.run_download()
+        self.assertIn("保留", error)
+        self.assert_no_payment_attempt()
+        self.assertEqual(51, self.store.snapshot()["account_metrics"]["default"]["points"])
+
+    def test_cross_origin_balance_page_is_not_read(self):
+        self.agent.HIGHSPEED_BALANCE_MAX_AGE = 0
+        self.agent.limiter = None
+        self.agent.context.new_page.return_value.url = "https://example.invalid/my/assist-my-set"
+        self.agent.read_points = MagicMock(return_value=100)
+        _, error = self.run_download()
+        self.assertIn("无法核实当前积分余额", error)
+        self.agent.read_points.assert_called_once_with()
+        self.assert_no_payment_attempt()
+
+    def test_expired_auxiliary_page_keeps_the_download_worker_context(self):
+        worker = object.__new__(DownloadWorker)
+        worker.store, worker.accounts = self.store, self.agent.accounts
+        download_page, context = MagicMock(), MagicMock()
+        worker.page, worker.context = download_page, context
+        worker.main = MagicMock()
+        worker.main.fetch_state.return_value = {"cookies": [], "origins": []}
+        worker.stop = threading.Event()
+        worker.ensure = MagicMock()
+        worker.limiter = MagicMock()
+        worker.limiter.slot.return_value = nullcontext()
+        worker.read_points = MagicMock()
+        worker._refreshed = False
+        worker.HIGHSPEED_BALANCE_MAX_AGE = 0
+        balance_page = context.new_page.return_value
+        balance_page.url = hp.BASE + "/site/login"
+
+        with patch.object(worker, "assert_mcp_authority", wraps=worker.assert_mcp_authority) as authority:
+            with self.assertRaisesRegex(SessionExpired, "账户登录状态已失效"):
+                worker.highspeed_balance(100, 0)
+            authority.assert_called_once_with()
+
+        self.assertIs(download_page, worker.page)
+        self.assertIs(context, worker.context)
+        self.assertFalse(worker._refreshed)
+        worker.ensure.assert_not_called()
+        worker.main.fetch_state.assert_not_called()
+        worker.read_points.assert_not_called()
+        worker.limiter.slot.assert_called_once_with(worker.stop)
+        download_page.close.assert_not_called()
+        context.close.assert_not_called()
+        balance_page.goto.assert_called_once_with(hp.BASE + "/my/assist-my-set", wait_until="domcontentloaded", timeout=45000)
+        balance_page.close.assert_called_once_with()
+
+    def test_live_free_path_ignores_paid_reserve_and_daily_cap(self):
+        self.store.update_account("default", points=500)
+        self.prefs(smart_config=dict(reserve=999, daily_cap=10), rules_version="")
+        settings.record_spend(self.store, "default", 10)
+        _, error = self.run_download()
+        self.assertIsNone(error)
+        self.assertEqual(["highspeed"], self.clicked)
+        self.assertEqual("free", self.store.get(self.item)["highspeed_paid"][0]["status"])
+        self.assertEqual((10, 0), self.spend())
+
+    def test_pending_publish_can_push_balance_below_free_threshold(self):
+        self.store.update_account("default", points=500)
+        self.prefs(rules_version="")
+        self.assertEqual("", self.store.mutate(lambda data: settings.reserve_spend(data, "default", "publish:other", 2)))
+        _, error = self.run_download()
+        self.assertIn("确认高速下载费用规则", error)
+        self.assert_no_payment_attempt()
+        self.assertEqual((0, 2), self.spend())
+
+    def test_publish_waits_for_free_highspeed_fee_decision(self):
+        self.store.update_account("default", points=500)
+        self.prefs(rules_version="")
+        publication = self.store.add("Fictional publication", "10.0000/test.publish")
+        in_confirmation = threading.Event()
+        release_confirmation = threading.Event()
+        requesting_publication_lock = threading.Event()
+        order, errors = [], []
+        original_confirm = self.agent.confirm_highspeed
+        original_lock = self.store.site_spending_lock
+
+        def confirm(item_id):
+            in_confirmation.set()
+            if not release_confirmation.wait(10):
+                raise AssertionError("test did not release the high-speed confirmation")
+            outcome = original_confirm(item_id)
+            order.append("free decision")
+            return outcome
+
+        def publish():
+            attempt = self.agent.reserve_publication(publication, "default", 10, "", {}, 500)
+            order.append("publish reserved")
+            self.assertEqual(10, attempt["point"])
+
+        def run(action):
+            try:
+                action()
+            except Exception as exc:
+                errors.append(exc)
+
+        download_thread = threading.Thread(target=run, args=(lambda: self.agent.download(self.item),))
+        publish_thread = threading.Thread(target=run, args=(publish,))
+
+        def observe_lock(account_id):
+            lock = original_lock(account_id)
+            if threading.current_thread() is publish_thread:
+                requesting_publication_lock.set()
+            return lock
+
+        self.agent.confirm_highspeed = confirm
+        # This test isolates account spending serialization while the answered item is still open.
+        with (patch.object(self.agent, "assert_publish_gate"),
+              patch.object(self.store, "site_spending_lock", side_effect=observe_lock)):
+            download_thread.start()
+            try:
+                self.assertTrue(in_confirmation.wait(5))
+                publish_thread.start()
+                self.assertTrue(requesting_publication_lock.wait(5))
+                self.assertTrue(original_lock("default").locked())
+                self.assertIsNone(self.store.get(publication).get("publish_action"))
+            finally:
+                release_confirmation.set()
+                download_thread.join(5)
+                if publish_thread.ident is not None:
+                    publish_thread.join(5)
+        self.assertFalse(download_thread.is_alive() or publish_thread.is_alive())
+        self.assertEqual([], errors)
+        self.assertEqual(["free decision", "publish reserved"], order)
+        self.assertEqual((0, 10), self.spend())
+        self.assertEqual("free", self.store.get(self.item)["highspeed_paid"][0]["status"])
+
+    def test_paid_retry_rechecks_cap_after_click_error(self):
+        settings.record_spend(self.store, "default", 8)
+        original = self.change_entry(fail=TimeoutError("click was not dispatched in this fixture"))
+        with self.assertRaises(RetryScheduled):
+            self.agent.download(self.item)
+        self.assertFalse(self.store.site_spending_lock("default").locked())
+        item = self.store.get(self.item)
+        self.assertEqual("retrying", item["status"])
+        self.assertEqual("uncertain", item["highspeed_payment"]["status"])
+        self.assertFalse(item.get("highspeed_paid"))
+        self.assertEqual((8, 2), self.spend())
+        self.assertEqual([], self.clicked)
+
+        self.agent.page.locator.side_effect = original
+        settings.record_spend(self.store, "default", 2)
+        self.prefs(mcp_website_actions=True, mcp_actions_account="default")
+        api = McpApi(self.store, self.agent.accounts, None, None, lambda: True)
+        context = SimpleNamespace(store=self.store, accounts=self.agent.accounts, agent=self.agent, pipeline=None, mcp_api=api)
+        item = dict(self.store.get(self.item), stage="fulfilled")
+        client = SimpleNamespace(state=lambda: {"items": [item]},
+                                 post=lambda path, body: route_browser(context, None, body, path, None))
+        with patch.object(self.agent, "enqueue") as enqueue:
+            reply, _ = cmd_retry(client, SimpleNamespace(id=self.item))
+            self.assertTrue(reply["ok"])
+            self.assertEqual(("download", self.item), enqueue.call_args.args[:2])
+        self.assertEqual(0, self.store.get(self.item)["highspeed_clicks"])
+        _, error = self.run_download()
+        self.assertIn("超过智能模式每日上限", error)
+        self.assertEqual((10, 2), self.spend())
+        self.assertEqual([], self.clicked)
+        item = self.store.get(self.item)
+        self.assertEqual("daily_cap", item["spending_wait"]["kind"])
+        account = self.store.snapshot()["account_metrics"]["default"]
+        self.assertEqual(0, settings.incremental_pending_cost(item, account))
+
+        self.prefs(smart_config=dict(reserve=50, daily_cap=12))
+        _, error = self.run_download()
+        self.assertIsNone(error)
+        self.assertEqual((12, 0), self.spend())
+        self.assertEqual(["highspeed"], self.clicked)
+        self.assertEqual("confirmed", self.store.get(self.item)["highspeed_payment"]["status"])
+
+    def test_missing_entry_leaves_no_reservation(self):
+        self.change_entry(missing=True)
+        _, error = self.run_download()
+        self.assertIn("高速通道入口已变化", error)
+        self.assert_no_payment_attempt()
+        self.assertEqual((0, 0), self.spend())
+
+    def test_explicit_cancellation_releases_a_new_reservation(self):
+        cancel = hp.El("取消")
+        text = hp.RULES.replace("扣 2 积分", "扣 5 积分") + " 确认使用高速通道"
+        self.agent.visible_layers.return_value = [(hp.El(text, buttons=[cancel]), text)]
+        _, error = self.run_download()
+        self.assertIn("已取消", error)
+        self.assertEqual(1, cancel.clicks)
+        self.assertEqual((0, 0), self.spend())
+        self.assertFalse(self.store.get(self.item).get("highspeed_paid"))
+        self.assertEqual("cancelled", self.store.get(self.item)["highspeed_payment"]["status"])
+
+    def test_unconfirmed_direct_download_can_finish_without_claiming_payment(self):
+        self.agent.visible_layers.return_value = []
+        _, error = self.run_download()
+        self.assertIsNone(error)
+        self.agent.save_download.assert_called_once()
+        self.assertEqual((0, 2), self.spend())
+        self.assertFalse(self.store.get(self.item).get("highspeed_paid"))
+        self.assertEqual("uncertain", self.store.get(self.item)["highspeed_payment"]["status"])
+
+    def test_fresh_balance_after_download_covers_only_the_wallet_hold(self):
+        self.agent.visible_layers.return_value = []
+        revision_before_download = settings.points_revision(self.store, "default")
+        _, error = self.run_download()
+        self.assertIsNone(error)
+        self.assertFalse(settings.refresh_points(self.store, "default", 52, revision_before_download))
+        self.assertTrue(settings.balance_reserve_block(
+            self.store.snapshot(), "default", "publish:other", 2, balance=52, reserve=50))
+        revision = settings.points_revision(self.store, "default")
+        self.assertTrue(settings.refresh_points(self.store, "default", 52, revision))
+        self.assertFalse(settings.balance_reserve_block(
+            self.store.snapshot(), "default", "publish:other", 2, balance=52, reserve=50))
+        self.assertEqual((0, 2), self.spend())
+
+        api = McpApi(self.store, self.agent.accounts, None, None, lambda: True)
+        client = SimpleNamespace(post=lambda _path, body: api.do_result(body))
+        reply, _ = cmd_result(client, SimpleNamespace(id=self.item))
+        self.assertEqual({"status": "uncertain", "points": 2}, reply["highspeed_payment"])
+        self.assertIn("待核实", reply["payment_note"])
+
+    def test_legacy_history_and_unrelated_spend_do_not_prove_payment(self):
+        legacy = dict(file_id="FILE1", time="t", charged=True, mode="force")
+        settings.record_spend(self.store, "default", 9)
+        self.store.update(self.item, highspeed_clicks=1, highspeed_paid=[legacy])
+        _, error = self.run_download()
+        self.assertIn("超过智能模式每日上限", error)
+        self.assertEqual([], self.clicked)
+        self.assertEqual((9, 0), self.spend())
+        self.prefs(smart_config=dict(reserve=50, daily_cap=12))
+        _, error = self.run_download()
+        self.assertIsNone(error)
+        self.assertEqual(["highspeed"], self.clicked)
+        self.assertEqual((9, 2), self.spend())
+        self.assertEqual([legacy], self.store.get(self.item)["highspeed_paid"])
+        self.assertEqual("uncertain", self.store.get(self.item)["highspeed_payment"]["status"])
+
+    def test_cross_day_retry_reserves_again_without_double_confirming_unknown_charge(self):
+        yesterday = datetime.now().astimezone() - timedelta(days=1)
+        original = self.change_entry(fail=TimeoutError("previous click uncertain"))
+        with patch("ablesci.website.agent_download.datetime") as clock:
+            clock.now.return_value = yesterday
+            with self.assertRaises(RetryScheduled):
+                self.agent.download(self.item)
+        self.assertEqual((0, 2), self.spend(yesterday))
+        self.assertEqual((0, 0), self.spend())
+
+        self.agent.page.locator.side_effect = original
+        settings.record_spend(self.store, "default", 9)
+        _, error = self.run_download()
+        self.assertIn("超过智能模式每日上限", error)
+        self.assertEqual((0, 2), self.spend(yesterday))
+        self.assertEqual((9, 0), self.spend())
+
+        self.prefs(smart_config=dict(reserve=50, daily_cap=12))
+        for _ in range(2):
+            self.outcomes = ["complete"]
+            _, error = self.run_download()
+            self.assertIsNone(error)
+            self.assertEqual((9, 2), self.spend())
+            item = self.store.get(self.item)
+            self.assertTrue(item["highspeed_payment"]["prior_day_uncertain"])
+            self.assertFalse(item.get("highspeed_paid"))
+
+
 class AgentTests(hp.DownloadHarness, unittest.TestCase):
     """Reuses the mocked download harness of test_download_settings."""
 
@@ -160,7 +519,8 @@ class AgentTests(hp.DownloadHarness, unittest.TestCase):
     def test_force_mode_repeats_a_paid_file_without_charging(self):
         self.store.update_account("default", points=100)
         self.prefs(download_highspeed="force", download_highspeed_chosen=True, rules_version=RULES_VERSION)
-        self.store.update(self.item, highspeed_paid=[dict(file_id="FILE1", time="t", charged=True, mode="force")], highspeed_clicks=1)
+        self.store.update(self.item, highspeed_paid=[dict(file_id="FILE1", time="t", charged=True, mode="force", status="confirmed")],
+                          highspeed_clicks=1)
         self.outcomes = ["complete"]
         spy, error = self.run_download()
         self.assertIsNone(error)

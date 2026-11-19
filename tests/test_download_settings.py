@@ -428,7 +428,8 @@ if __name__ == "__main__":
 class LineContextTests(unittest.TestCase):
     def test_switch_context_cleared_before_patient_and_highspeed(self):
         # Real 2026-10-20: the free-line 'switch' rule leaked into patient waiting and high speed and cut both off.
-        import re
-        source = open(__import__("ablesci.website.agent_download", fromlist=["x"]).__file__, encoding="utf-8").read()
+        from pathlib import Path
+        from ablesci.website import agent_download
+        source = Path(agent_download.__file__).read_text(encoding="utf-8")
         self.assertRegex(source, r"self\._line_ctx = None\s+# patient mode")
-        self.assertRegex(source, r"self\._line_ctx = None\s+# the free-line switch rule never applies to high speed\s+speed_button\.click\(\)")
+        self.assertRegex(source, r"self\._line_ctx = None\s+# the free-line switch rule never applies to high speed\s+try:\s+speed_button\.click\(\)")

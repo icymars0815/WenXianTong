@@ -19,6 +19,7 @@ REWARD_MIN = 10
 REWARD_DEFAULT = 10
 UNKNOWN_POINTS_CAP = 200
 KEEP_BATCHES = 30
+VISIBLE_COMPLETED_BATCHES = 10
 
 
 def _is_int(value):
@@ -185,41 +186,88 @@ def new_batch_id():
     return uuid.uuid4().hex[:10]
 
 
+def _batch_record(batch_id, account_id, item_ids, origin, created):
+    return dict(id=batch_id, account_id=account_id, origin=origin, created=created, item_ids=list(item_ids),
+                screened=[], screening_done_at=None, confirmed_at=None, confirmed_ids=[], prompted=False, deferred_at=None)
+
+
 def create_batch(store, batch_id, account_id, item_ids, origin="app"):
     with store.lock:
-        batch = dict(id=batch_id, account_id=account_id, origin=origin, created=now(), item_ids=list(item_ids), screened=[], screening_done_at=None,
-                     confirmed_at=None, confirmed_ids=[], prompted=False, deferred_at=None)
+        batch = _batch_record(batch_id, account_id, item_ids, origin, now())
         batches = store.data.setdefault("batches", [])
         batches.append(batch)
-        store.data["batches"] = batches[-KEEP_BATCHES:]
+        by_id = {item["id"]: item for item in store.data["items"]}
+        kept = []
+        completed = 0
+        for candidate in reversed(batches):
+            items = _items_of(by_id, candidate)
+            if phase_of(candidate, items) == "done":
+                completed += 1
+                if completed > KEEP_BATCHES:
+                    continue
+            kept.append(candidate)
+        store.data["batches"] = list(reversed(kept))
         store.save()
     store.event("已导入 %d 条新文献，开始筛选免费全文。" % len(item_ids), kind="intake", batch_id=batch_id)
     return batch
+
+
+def recover_missing_batches(store):
+    """Restore unfinished batches whose membership is still recorded on the queue items."""
+    with store.lock:
+        batches = store.data.get("batches", [])
+        known_ids = {batch["id"] for batch in batches}
+        orphaned = {}
+        for item in store.data["items"]:
+            batch_id = item.get("batch_id")
+            if isinstance(batch_id, str) and batch_id and batch_id not in known_ids:
+                orphaned.setdefault(batch_id, []).append(item)
+        recovered = []
+        for batch_id, items in orphaned.items():
+            accounts = {item.get("account_id", "default") for item in items}
+            if len(accounts) != 1 or any(item["source"] not in ("import", "website") for item in items):
+                continue
+            if any(item.get("request_batch_id") not in (None, "", batch_id) for item in items):
+                continue
+            created = min((item["created"] for item in items if item.get("created")), default=now())
+            batch = _batch_record(batch_id, accounts.pop(), [item["id"] for item in items], "recovered", created)
+            if not any(screening_candidate(item) for item in items):
+                batch["screening_done_at"] = now()
+                if phase_of(batch, items) == "done":
+                    continue
+            confirmed = [item for item in items if item.get("request_confirmed") is True and item.get("request_batch_id") == batch_id]
+            batch.update(prompted=True, confirmed_ids=sorted(item["id"] for item in confirmed),
+                         confirmed_at=max((item["request_confirmed_at"] for item in confirmed if item.get("request_confirmed_at")),
+                                          default=None))
+            recovered.append(batch)
+        if recovered:
+            store.data["batches"] = sorted([*batches, *recovered], key=lambda batch: batch["created"])
+            store.save()
 
 
 def find_batch(store, batch_id):
     return next((b for b in store.data.get("batches", []) if b["id"] == batch_id), None)
 
 
-def _items_of(snapshot, batch):
-    by_id = {i["id"]: i for i in snapshot["items"]}
+def _items_of(by_id, batch):
     return [by_id[i] for i in batch["item_ids"] if i in by_id]
 
 
 def screening_candidate(item):
     return (item.get("source") == "import" and bool(item.get("doi")) and not item.get("oa_check") and not item.get("pdf")
-            and stage_of(item) == "queued")
+            and item.get("request_confirmed") is not True and stage_of(item) == "queued")
 
 
 def next_screening(store, oa_first=True, notifier=None):
     """Item id to screen next (marked as screened immediately), or None; a batch with nothing left is finished."""
     finished = []
     with store.lock:
+        by_id = {item["id"]: item for item in store.data["items"]} if oa_first else {}
         for batch in store.data.get("batches", []):
             if batch.get("screening_done_at"):
                 continue
             if oa_first:
-                for item in _items_of(store.data, batch):
+                for item in _items_of(by_id, batch):
                     if screening_candidate(item):
                         # An interrupted worker may have marked the item before saving its result.
                         # Pipeline.screen_step serializes workers, so a still-missing result is retryable.
@@ -238,8 +286,11 @@ def next_screening(store, oa_first=True, notifier=None):
 
 def _announce_screened(store, batch_id, notifier=None):
     snap = store.snapshot()
-    batch = next(b for b in snap["batches"] if b["id"] == batch_id)
-    rows = [classify(i, True) for i in _items_of(snap, batch)]
+    batch = next((b for b in snap["batches"] if b["id"] == batch_id), None)
+    if batch is None:
+        return
+    by_id = {item["id"]: item for item in snap["items"]}
+    rows = [classify(i, True) for i in _items_of(by_id, batch)]
     wanted = sum(1 for r in rows if r["checked"])
     review_count = sum(1 for r in rows if r["code"] == "oa_review")
     if review_count and not any(r["selectable"] for r in rows):
@@ -248,7 +299,7 @@ def _announce_screened(store, batch_id, notifier=None):
         store.event("免费全文筛选完成：%d 条建议向科研通求助，待确认。" % wanted, kind="intake", batch_id=batch_id, action="open-batch")
         cfg = app_settings.smart(snap.get("preferences", {}))
         ai_decides = app_settings.ai_takeover(snap.get("preferences", {}), batch.get("account_id", "default")) and cfg["auto_confirm_max"]
-        if notifier and batch.get("origin") != "mcp" and not ai_decides:   # under AI takeover Pipeline.ai_auto_confirm asks only when needed
+        if notifier and batch.get("origin") not in ("mcp", "recovered") and not ai_decides:   # under AI takeover Pipeline.ai_auto_confirm asks only when needed
             notifier.notify("needs_action", "batch:" + batch_id, "待确认求助清单", "免费全文筛选完成：%d 条建议向科研通求助，待确认。" % wanted)
     else:
         store.event("免费全文筛选完成：无需向科研通求助。", kind="intake", batch_id=batch_id)
@@ -315,8 +366,13 @@ def phase_of(batch, items):
         return "requesting"
     if any(s in ("submitted", "fulfilled", "downloading", "awaiting_decision") for s in stages):
         return "monitoring"
-    if any(classify(i)["code"] == "oa_review" for i in items):
-        return "awaiting_confirmation"
+    auto = batch.get("ai_auto")
+    ask_ids = set(auto.get("ask") or ()) if isinstance(auto, dict) else set()
+    recovered = batch.get("origin") == "recovered"
+    for item in items:
+        row = classify(item)
+        if row["code"] == "oa_review" or (row["selectable"] and (recovered or item["id"] in ask_ids)):
+            return "awaiting_confirmation"
     return "done"
 
 
@@ -386,11 +442,19 @@ def public_batch(batch, items, prefs, points):
 
 
 def public_batches(snapshot, account_id, prefs, points):
+    by_id = {item["id"]: item for item in snapshot["items"]}
     out = []
-    for batch in snapshot.get("batches", []):
-        if batch.get("account_id", "default") == account_id:
-            out.append(public_batch(batch, _items_of(snapshot, batch), prefs, points))
-    return list(reversed(out))[:10]
+    completed = 0
+    for batch in reversed(snapshot.get("batches", [])):
+        if batch.get("account_id", "default") != account_id:
+            continue
+        view = public_batch(batch, _items_of(by_id, batch), prefs, points)
+        if view["phase"] == "done":
+            if completed == VISIBLE_COMPLETED_BATCHES:
+                continue
+            completed += 1
+        out.append(view)
+    return out
 
 
 def prepare_confirm(store, batch_id, item_ids, rewards, points, account_id):

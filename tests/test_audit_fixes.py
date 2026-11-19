@@ -433,6 +433,25 @@ class M2AiKeyTests(unittest.TestCase):
 
 
 class M3M4StoreTests(unittest.TestCase):
+    def test_temporary_windows_sharing_denial_does_not_drop_a_queue_update(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(folder)
+            original = Path.replace
+            calls = []
+
+            def replace(path, target):
+                calls.append(target)
+                if len(calls) == 1:
+                    error = PermissionError("temporary sharing denial")
+                    error.winerror = 5
+                    raise error
+                return original(path, target)
+
+            with patch.object(Path, "replace", replace):
+                store.update_account("default", points=52)
+            self.assertEqual([store.file, store.file], calls)
+            self.assertEqual(52, Store(folder).snapshot()["account_metrics"]["default"]["points"])
+
     def test_save_holds_the_store_lock(self):
         with tempfile.TemporaryDirectory() as temp:
             store = Store(temp)

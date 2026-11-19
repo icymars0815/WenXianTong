@@ -1,4 +1,5 @@
 """Publishing a request (single paper): lookup layer, reward, confirm prompts, stop/retry (BrowserAgent mixin, moved unchanged from browser_agent.py in refactor stage 3)."""
+from contextlib import contextmanager
 import re
 import time
 from datetime import datetime
@@ -8,17 +9,23 @@ from ablesci.website import reference_check
 from ablesci.flow import settings as app_settings
 from ablesci.flow.core import doi_value, now
 from ablesci.papers.metadata import fetch_metadata
-from ablesci.flow.pipeline import stage_of, gate, tier, item_reward
+from ablesci.flow.pipeline import stage_of, account_publish_gate
 from ablesci.website.agent_common import PreconditionError
 
 
 class PublishMixin:
-    def publish_stop(self, item_id, kind, reason, check=None, pause=False, notify_kind="needs_action"):
+    def publish_stop(self, item_id, kind, reason, check=None, pause=False, notify_kind="needs_action", gate_acknowledged=False):
         """Nothing is (or no longer can be) submitted: item -> attention with what was read and a screenshot, then stop."""
         if kind == "gate":
             # The site wants an answered request handled first: not an error. Nothing was submitted, the item stays queued;
-            # the stored balance is treated as stale and the pipeline waits until the next sync (pipeline.next_step "site_gate").
-            self.store.update_account(account_id=self.accounts.active_id, site_gate=now(), points=None)
+            # Keep the account paused until the next successful status sync.
+            self.store.update_account(account_id=self.accounts.active_id, site_gate=datetime.now().astimezone().isoformat(),
+                                      site_gate_sync_issue=None, site_gate_ack_required=False)
+            acknowledged = True if gate_acknowledged else self.acknowledge_publish_gate()
+            if acknowledged:
+                self.store.event("已确认阅读科研通的未处理应助提示。", item_id=item_id, kind="publish")
+            elif acknowledged is False:
+                self.store.update_account(account_id=self.accounts.active_id, site_gate_ack_required=True)
             self.store.event("求助未提交：" + reason, item_id=item_id, kind="publish", action="focus")
             self.notify_user(notify_kind, f"publish:{item_id}:{kind}", "需先处理应助", reason)
             raise PreconditionError(reason)
@@ -131,27 +138,135 @@ class PublishMixin:
                 break
         self.publish_stop(item_id, "lookup_timeout", "科研通在 50 秒内未返回识别结果，未提交。请打开求助页面查看", check)
 
-    def confirm_quick_tip(self):
-        """「快捷提示」layer.confirm: press 直接提交 (only reached after every check passed). Returns an error text or ''."""
+    def assert_publish_gate(self, data, account_id):
+        blocked = account_publish_gate(data, account_id)
+        if blocked["blocked"]:
+            raise _PublishGateBlocked(blocked["reason"])
+
+    def publish_gate_layers(self):
+        return [layer for layer, text in self.visible_layers() if pp.is_publish_gate_notice(text)]
+
+    def acknowledge_publish_gate(self):
+        """Return True after acknowledgement, False for an unsafe visible notice, or None if no notice appeared."""
+        label = re.compile(r"^\s*(?:确定|知道了|我知道了|好的|关闭)\s*$")
         for _ in range(4):
+            matches = [(layer, text) for layer, text in self.visible_layers()
+                       if (pp.classify_failure(text) or {}).get("kind") == "gate"]
+            if matches:
+                if self.stop.is_set() or len(matches) != 1 or not pp.is_publish_gate_notice(matches[0][1]):
+                    return False
+                controls = matches[0][0].locator(".layui-layer-btn a, button")
+                button = controls.filter(has_text=label)
+                if controls.count() != 1 or button.count() != 1:
+                    return False
+                try:
+                    self.assert_mcp_authority()
+                    button.first.click(timeout=3000)
+                except Exception:
+                    return False
+                return True
+            if self.stop.is_set():
+                return None
+            self.page.wait_for_timeout(250)
+        return None
+
+    @contextmanager
+    def native_publish_notices(self):
+        """Handle native informational alerts during one submit action; cancel other native dialog actions."""
+        page = self.page
+        notice = dict(refused=False, acknowledged=False, other=False)
+
+        def handle(dialog):
+            if dialog.type == "alert" and pp.is_publish_gate_notice(dialog.message) and not notice["refused"] and not self.stop.is_set():
+                notice["refused"] = True
+                try:
+                    self.assert_mcp_authority()
+                    dialog.accept()
+                except Exception:
+                    dialog.dismiss()
+                else:
+                    notice["acknowledged"] = True
+            else:
+                notice["other"] = True
+                dialog.dismiss()
+
+        page.on("dialog", handle)
+        try:
+            yield notice
+        finally:
+            page.remove_listener("dialog", handle)
+
+    def check_publish_notices(self, native_notice):
+        if native_notice.get("refused") or self.publish_gate_layers():
+            raise _SiteGateRefused(native_notice.get("acknowledged", False))
+
+    def confirm_quick_tip(self, account_id, native_notice):
+        """Confirm '直接提交' only after every check has passed."""
+        for _ in range(4):
+            self.check_publish_notices(native_notice)
+            if native_notice.get("other"):
+                raise ValueError("科研通出现无法确认的浏览器提示")
             for layer, text in self.visible_layers():
                 if "快捷提示" in text:
                     button = layer.locator(".layui-layer-btn a", has_text="直接提交")
                     if button.count() != 1:
                         return "出现“快捷提示”，但未找到唯一的“直接提交”按钮，未提交"
+                    self.assert_publish_gate(self.store.snapshot(), account_id)
                     button.first.click()
                     return ""
             self.page.wait_for_timeout(500)
         return ""
+
+    def reserve_publication(self, item_id, account_id, reward, close_at, check, balance):
+        blocked = ""
+
+        def reserve(data, item):
+            nonlocal blocked
+            if item.get("publish_action") or item.get("assist_url"):
+                raise PreconditionError("仅可发布尚未发布、未尝试过的本地求助")
+            self.assert_publish_gate(data, account_id)
+            key = app_settings.publish_spend_key(item_id)
+            floor = app_settings.balance_reserve_block(data, account_id, key, reward, balance=balance)
+            if floor:
+                raise PreconditionError("未提交：" + floor)
+            blocked = app_settings.reserve_spend(data, account_id, key, reward, datetime.fromisoformat(stamp))
+            if blocked:
+                return dict(spending_wait=dict(kind="daily_cap", points=reward), note=blocked)
+            return dict(publish_action=attempt, publish_check=dict(check, kind="submitting", time=stamp))
+
+        with self.store.site_spending_lock(account_id):
+            self.assert_mcp_authority()
+            if self.stop.is_set():
+                raise PreconditionError("已停止，未发布")
+            stamp = now()
+            attempt = dict(status="attempted", point=reward, close_at=close_at, time=stamp)
+            self.store.mutate_item(item_id, reserve)
+        if blocked:
+            raise PreconditionError("未提交：" + blocked)
+        return attempt
+
+    def update_publish_attempt(self, item_id, account_id, attempt, *, uncertain=False):
+        def update(data, item):
+            if item.get("publish_action") != attempt:
+                return None
+            if uncertain:
+                return dict(publish_action=dict(attempt, status="uncertain"))
+            app_settings.resolve_spend(data, account_id, app_settings.publish_spend_key(item_id), charged=False)
+            return dict(publish_action=None)
+
+        self.store.mutate_item(item_id, update)
 
     def publish(self, item_id):
         item = self.store.get(item_id)
         if not item or item["source"] == "demo":
             raise PreconditionError("请先导入真实 DOI 或标题。演示数据不能提交到科研通")
         self.assert_account(item)
+        account_id = self.accounts.active_id
         if stage_of(item) != "queued" or item.get("publish_action"):
             raise PreconditionError("仅可发布尚未发布、未尝试过的本地求助")
-        prefs = self.store.snapshot().get("preferences", {})
+        snapshot = self.store.snapshot()
+        self.assert_publish_gate(snapshot, account_id)
+        prefs = snapshot.get("preferences", {})
         doi = doi_value(item.get("doi", ""))
         check = dict(expected_doi=doi, item_title=item.get("title", ""))
         if not doi:
@@ -160,34 +275,25 @@ class PublishMixin:
         if block:
             self.publish_stop(item_id, "not_auto", block, check)
 
-        def recheck():
-            snapshot = self.store.snapshot()
-            active = self.accounts.active_id
-            mine = [i for i in snapshot["items"] if i.get("source") != "demo" and i.get("account_id", "default") == active]
-            stored = snapshot.get("account_metrics", {}).get(active, {}).get("points")
-            blocked = gate(mine, stored, item_reward(item, prefs, stored))
-            if blocked["blocked"]:
-                raise PreconditionError(blocked["reason"])
-            return stored
-        stored_before = recheck()
         ref_title = self.require_verified_reference(item, check)
         check["reference_title"] = ref_title
         block = pp.auto_publish_block([ref_title], doi)
         if block:
             self.publish_stop(item_id, "not_auto", block, check)
+        self.assert_publish_gate(self.store.snapshot(), account_id)
+        revision = app_settings.points_revision(self.store, account_id)
         self.goto("/assist/create", interactive=False)
         try:
             points = self.read_points()
         except Exception:
             points = None
         if points is not None:
-            self.store.update_account(account_id=self.accounts.active_id, points=points)
-        else:
-            points = self.store.snapshot().get("account_metrics", {}).get(self.accounts.active_id, {}).get("points")
-        recheck()
-        if tier(stored_before, item_reward(item, prefs, stored_before)) == "batch" and tier(points, item_reward(item, prefs, points)) == "single":
-            raise PreconditionError("科研通页面显示当前积分 %s，发布本条（悬赏 %d）后将低于 500，与之前记录的积分不符；未提交。已更新积分，请按逐条求助规则重新规划"
-                                    % (points, item_reward(item, prefs, points)))
+            app_settings.refresh_points(self.store, account_id, points, revision)
+        snapshot = self.store.snapshot()
+        self.assert_publish_gate(snapshot, account_id)
+        current_points = snapshot.get("account_metrics", {}).get(account_id, {}).get("points")
+        if type(current_points) is int:
+            points = min(points, current_points) if type(points) is int else current_points
         page = self.page
         if pp.page_restricted(page.locator("body").inner_text(timeout=5000)):
             failure = pp.classify_failure("受限")
@@ -202,6 +308,7 @@ class PublishMixin:
         with self.throttled():
             page.locator("button.onekey-search").click()
         layer, text = self.wait_lookup_layer(item_id, check)
+        self.assert_publish_gate(self.store.snapshot(), account_id)
         scraped = pp.parse_lookup_text(text)
         check.update(doi=scraped["doi"], title=scraped["title"], similarity=scraped["similarity"], journal=scraped["journal"],
                      type=scraped["type"], min_reward=scraped["min_reward"], layer_text=scraped["text"][:600])
@@ -296,69 +403,90 @@ class PublishMixin:
             raise ValueError("已停止，未发布")
         self.assert_mcp_authority()
 
-        def action(status):
-            return dict(status=status, point=reward, close_at=close_at, time=now())
-        self.store.update(item_id, publish_action=action("attempted"), publish_check=dict(check, kind="submitting", time=now()))
+        attempt = None
+        native_notice = {}
         try:
-            with self.throttled():
+            with self.throttled(), self.native_publish_notices() as native_notice:
                 with page.expect_response(lambda r: "check-before-assist-create" in r.url, timeout=30000) as info:
+                    attempt = self.reserve_publication(item_id, account_id, reward, close_at, check, points)
                     submit.click()
-                    tip_error = self.confirm_quick_tip()
+                    tip_error = self.confirm_quick_tip(account_id, native_notice)
                     if tip_error:
                         raise _TipError(tip_error)
+            self.check_publish_notices(native_notice)
             data = info.value.json()
+        except _SiteGateRefused as exc:
+            self.update_publish_attempt(item_id, account_id, attempt)
+            self.publish_stop(item_id, "gate", pp.GATE_FAILURE_MESSAGE, gate_acknowledged=exc.acknowledged)
+        except _PublishGateBlocked:
+            # A visible quick confirmation was left untouched. No publication took place.
+            if attempt is not None:
+                self.update_publish_attempt(item_id, account_id, attempt)
+            raise
         except _TipError as exc:
-            self.store.update(item_id, publish_action=None)
+            self.update_publish_attempt(item_id, account_id, attempt)
             self.publish_stop(item_id, "quick_tip", str(exc), check)
         except Exception:
-            self.store.update(item_id, publish_action=action("uncertain"))
+            if attempt is None:
+                raise
+            if native_notice.get("refused") or self.publish_gate_layers():
+                self.update_publish_attempt(item_id, account_id, attempt)
+                self.publish_stop(item_id, "gate", pp.GATE_FAILURE_MESSAGE, gate_acknowledged=native_notice.get("acknowledged", False))
+            self.update_publish_attempt(item_id, account_id, attempt, uncertain=True)
             raise ValueError("发布结果未确认。请在科研通“我的求助”查看，不自动重复提交")
         data = data if isinstance(data, dict) else {}
         code, message = data.get("code"), str(data.get("msg") or "")
         if code == 1:
-            self.store.update(item_id, publish_action=None)
+            self.update_publish_attempt(item_id, account_id, attempt)
             failure = pp.classify_failure(message)
             if failure:
                 self.publish_stop(item_id, failure["kind"], failure["message"], dict(check, site_message=message[:200]), pause=failure["pause"])
             self.publish_stop(item_id, "site_refused", "科研通未接受本次提交：" + (message[:120] or "未说明原因") + "（未重试）", dict(check, site_message=message[:200]))
         if code == 2:
-            reward = self.handle_confirm_prompt(item_id, message, reward, points, prefs, check)
+            self.update_publish_attempt(item_id, account_id, attempt)
+            attempt = self.handle_confirm_prompt(item_id, account_id, message, reward, points, prefs, check)
+            reward = attempt["point"]
         elif code != 0:
-            self.store.update(item_id, publish_action=action("uncertain"))
+            self.update_publish_attempt(item_id, account_id, attempt, uncertain=True)
             raise ValueError("发布结果未确认。请在科研通“我的求助”查看，不自动重复提交")
-        if not self.wait_published():
-            self.store.update(item_id, publish_action=action("uncertain"))
+        try:
+            confirmed = self.wait_published()
+        except Exception:
+            self.update_publish_attempt(item_id, account_id, attempt, uncertain=True)
+            raise
+        if not confirmed:
+            self.update_publish_attempt(item_id, account_id, attempt, uncertain=True)
             raise ValueError("发布结果未确认，下次同步将按标题自动对应，不自动重复提交")
         # Adopt the new request as a website-owned record so later syncs match it by URL.
         check["reward"] = reward
-        self.store.update(item_id, source="website", owned=True, assist_url=page.url, status="published", request_reward=reward,
-                          publish_action=action("confirmed"), publish_check=dict(check, kind="published", time=now()), publish_blocked=False,
-                          publish_retry=None, spending_wait=None, note="已发布，等待应助。")
+        if not self.complete_publication(item_id, page.url, account_id, check=check):
+            self.update_publish_attempt(item_id, account_id, attempt, uncertain=True)
+            raise ValueError("发布结果未确认，求助详情与本地记录冲突，请在科研通“我的求助”核实")
         self.store.event("已发布求助，悬赏 %d 积分，等待同步状态。" % reward, item_id=item_id, kind="publish")
-        app_settings.record_spend(self.store, self.accounts.active_id, reward)
-        if isinstance(points, int) and not isinstance(points, bool):
-            # The reward is deducted at publish time: keep the stored balance current for the next gate/tier decision.
-            self.store.update_account(account_id=self.accounts.active_id, points=points - reward)
 
-    def handle_confirm_prompt(self, item_id, message, reward, points, prefs, check):
+    def handle_confirm_prompt(self, item_id, account_id, message, reward, points, prefs, check):
         """code 2 「确认提示」. Only a pure “最低悬赏被提高” within the person's setting may be accepted; anything else stops."""
         page = self.page
+        if pp.is_publish_gate_notice(message):
+            self.publish_stop(item_id, "gate", pp.GATE_FAILURE_MESSAGE)
         layer, text = None, ""
         for _ in range(8):
             for candidate, content in self.visible_layers():
+                if pp.is_publish_gate_notice(content):
+                    self.publish_stop(item_id, "gate", pp.GATE_FAILURE_MESSAGE)
                 if "确认提示" in content or "仍然提交" in content:
                     layer, text = candidate, content
             if layer is not None:
                 break
             page.wait_for_timeout(500)
         full = (message + "\n" + text).strip()
-        self.store.update(item_id, publish_action=None)
         check = dict(check, confirm_text=full[:400])
         if layer is None:
             self.publish_stop(item_id, "code2_unknown", "科研通要求再次确认，但未出现确认窗口，未提交：" + " ".join(message.split())[:100], check)
         failure = pp.classify_failure(full)
         if failure:
             self.publish_stop(item_id, failure["kind"], failure["message"], check, pause=failure["pause"])
+        self.assert_publish_gate(self.store.snapshot(), account_id)
         needed = pp.parse_raise(full)
         if needed is None or needed <= reward:
             self.publish_stop(item_id, "code2_other", "科研通弹出了需用户亲自查看的确认提示（并非单纯的“最低悬赏上调”），未提交：" + " ".join(full.split())[:140], check)
@@ -375,12 +503,33 @@ class PublishMixin:
             self.publish_stop(item_id, "code2_other", "未找到唯一的“仍然提交”按钮，未提交", check)
         if self.stop.is_set():
             raise ValueError("已停止，未发布")
-        self.store.update(item_id, publish_action=dict(status="attempted", point=needed, time=now()))
         with self.throttled():
-            button.first.click()
+            attempt = self.reserve_publication(item_id, account_id, needed, check.get("close_at", ""), dict(check, reward=needed), points)
+            try:
+                with self.native_publish_notices() as native_notice:
+                    button.first.click()
+                    self.check_publish_notices(native_notice)
+                    if native_notice.get("other"):
+                        raise ValueError("科研通出现无法确认的浏览器提示")
+            except _SiteGateRefused as exc:
+                self.update_publish_attempt(item_id, account_id, attempt)
+                self.publish_stop(item_id, "gate", pp.GATE_FAILURE_MESSAGE, gate_acknowledged=exc.acknowledged)
+            except Exception:
+                self.update_publish_attempt(item_id, account_id, attempt, uncertain=True)
+                raise
         self.store.event("科研通将最低悬赏上调至 %d 积分，已按设置自动接受。" % needed, item_id=item_id, kind="publish")
-        return needed
+        return attempt
 
+
+
+class _SiteGateRefused(PreconditionError):
+    def __init__(self, acknowledged):
+        self.acknowledged = acknowledged
+        super().__init__(pp.GATE_FAILURE_MESSAGE)
+
+
+class _PublishGateBlocked(PreconditionError):
+    pass
 
 
 class _TipError(Exception):

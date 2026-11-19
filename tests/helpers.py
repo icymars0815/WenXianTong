@@ -130,6 +130,9 @@ class DownloadHarness:
         self.agent.page = self.make_page()
         self.agent.line_control = MagicMock(return_value=MagicMock(**{"get_attribute.return_value": "false", "is_checked.return_value": False}))
         self.agent.save_download = MagicMock()
+        confirm = El("确认使用高速通道")
+        text = RULES + " 确认使用高速通道 取消"
+        self.agent.visible_layers = MagicMock(return_value=[(El(text, buttons=[confirm, El("取消")]), text)])
         self.waits = []
 
         def wait(item_id, label, pending, settings=None, eta=False):
@@ -157,7 +160,12 @@ class DownloadHarness:
         def locator(selector, **_):
             m = MagicMock()
             if selector == "body":
-                m.inner_text.side_effect = lambda *a, **k: self.body
+                def body_text(*args, **kwargs):
+                    # Tests set their simulated account balance with update_account().
+                    points = self.store.snapshot().get("account_metrics", {}).get("default", {}).get("points")
+                    return self.body + ("\n当前拥有 %d 积分" % points if type(points) is int else "")
+
+                m.inner_text.side_effect = body_text
             elif selector == "table":
                 m.first.locator.side_effect = table_locator
                 m.first.inner_text.return_value = "table"
@@ -248,6 +256,7 @@ class FakePage:
         self.layers = []
         self.response = None            # dict served for check-before-assist-create
         self.nav = None                 # url reached after a successful submit
+        self.listeners = {}
         self.search = El(on_click=lambda: None)
         self.submit = El()
         self.el["button.onekey-search"] = self.search
@@ -273,6 +282,16 @@ class FakePage:
         if not self.nav:
             raise TimeoutError("no navigation")
         self.url = self.nav
+
+    def on(self, event, handler):
+        self.listeners.setdefault(event, []).append(handler)
+
+    def remove_listener(self, event, handler):
+        self.listeners[event].remove(handler)
+
+    def emit(self, event, value):
+        for handler in self.listeners.get(event, []):
+            handler(value)
 
     @contextlib.contextmanager
     def expect_response(self, predicate, timeout=0):

@@ -41,11 +41,15 @@ kytdl inbox --json
 | `needs_check` | AI 读取 PDF 证据并提交判断，见下一节。`status.pending_ai_review` 汇总待核验条目。 |
 | `needs_points` | 查积分预览。出现 `daily_cap_reached` 时按下文询问用户。 |
 | `needs_person` | 看 `reason` 和 `note`。提高最低悬赏、书目未核实、网站状态不确定须分别处理。 |
-| `download_failed` | 用 `kytdl retry <id> --json` 重新下载已有应助。连续两次仍失败时向用户说明。 |
+| `download_failed` | 用 `kytdl retry <id> --json` 重新下载已有应助。付费高速重试仍受当前积分保留值和每日上限约束。连续两次仍失败时向用户说明。 |
 | `file_unavailable` | 旧任务的 PDF 已无法交付，用 `get` 重新获取该条文献。 |
 | `not_requested` | 看 `note`，报告该篇未进入求助。 |
 
+`kytdl status --json` 的 `publish_gate` 显示发布是否被待处理应助暂停。一个账户可以有多条尚未收到应助的求助。收到应助后，须处理完该账户所有已收到的应助才能继续发布，积分余额不影响这项规则。
+
 每次恢复工作先读 `inbox`。把其中的结果告诉用户后执行 `kytdl inbox --ack --json`。收件箱和 `watch` 都需要 AI 主动读取。已关闭的 AI 对话不会被后台服务唤醒。
+
+`kytdl result <id> --json` 的 `highspeed_payment.status=uncertain` 表示高速扣费待核实。成功保存 PDF 后可以正常交付文件，并告知用户该笔费用仍待核实。若下载失败，可在积分限额内重试，或由用户在科研通核对积分明细并手动下载。
 
 ## 4. 核对 PDF
 
@@ -69,6 +73,8 @@ kytdl check <DOI> --title-file 原始标题.txt --json
 `mismatch` 表示证据冲突，先核对和纠正原始引用。`not_found` 表示本次未命中，`unavailable` 表示接口故障或结果不可用，`unsupported` 表示自动门槛暂不覆盖。需要时查看出版社、期刊或目录记录。书籍及章节可用 Crossref 核实。无 DOI 的书籍先查出版社或目录，再由用户决定如何求助。`reference_review` 或 `unverified_reference` 表示求助仍受阻。核实恢复、原金额仍获授权时，可按 `confirm <id> --reward N --confirmed` 重新排队，由服务再次校验。
 
 ### 申请积分授权
+
+`kytdl ai status --json` 中，`spent_today` 是本机已记账的当日积分，`pending_today` 是当日已预留、仍待核实的积分。两者都占用当日额度。向用户说明花费时分别报告两项。
 
 - **批次积分。** `kytdl confirm <batch_id> --json` 预览篇数和预计积分。可用 `--ids a,b` 指定条目。告诉用户本次具体金额，用户同意后对同一批次及范围加 `--confirmed`。
 - **网站提高悬赏。** 提示 `min_reward_raised` 时告诉用户 `site_min_reward`。新金额获同意后执行 `kytdl confirm <id> --reward <新金额> --confirmed --json`。书籍、章节、学位论文和疑难数据库的最低悬赏由网站给出。

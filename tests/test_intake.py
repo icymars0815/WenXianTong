@@ -3,11 +3,14 @@ import tempfile
 import threading
 import unittest
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
+from ablesci.cli import kytdl
 from ablesci.flow import deletion
+from ablesci.flow import settings
 from ablesci.flow import intake
 from ablesci.website.accounts import Accounts
 from ablesci.server.app import make_server
@@ -42,7 +45,7 @@ class StatusConstants(unittest.TestCase):
         self.assertEqual("attention", stage_of(imp("x", source="website", owned=True, assist_url="u", website_status="某个新状态")))
 
     def test_gate_text_is_fixed_rule(self):
-        blocked = gate([dict(id="d", title="Doc", source="website", owned=True, assist_url="u", website_status="待确认")], 100)
+        blocked = gate([dict(id="d", title="Doc", source="website", owned=True, assist_url="u", website_status="待确认")])
         self.assertTrue(blocked["blocked"])
         self.assertIn(GATE_TEXT, blocked["reason"])
 
@@ -141,6 +144,110 @@ class Flow(unittest.TestCase):
         self.assertFalse(intake.find_batch(reopened, "B1").get("screening_done_at"))
         reopened.update(a, oa_check={"status": "failed"})
         self.assertEqual(b, intake.next_screening(reopened))
+
+    def test_history_limit_retains_unfinished_batches_and_latest_completed(self):
+        stamp = NOW.isoformat()
+        a, *_ = self.make_batch()
+        waiting = self.store.add("Awaiting approval", "10.1234/awaiting", batch_id="awaiting",
+                                 oa_check={"status": "not_oa"})
+        intake.create_batch(self.store, "awaiting", "default", [waiting])
+        intake.mark(self.store, "awaiting", "default", screening_done_at=stamp)
+        monitoring = self.store.add(**{key: value for key, value in done_site(
+            "monitoring", batch_id="monitoring", request_batch_id="monitoring",
+            request_confirmed=True, website_status="求助中").items() if key != "id"})
+        intake.create_batch(self.store, "monitoring", "default", [monitoring])
+        intake.mark(self.store, "monitoring", "default", screening_done_at=stamp, confirmed_at=stamp)
+        paid = self.store.add(**{key: value for key, value in done_site(
+            "paid", batch_id="partial", request_batch_id="partial", request_confirmed=True).items() if key != "id"})
+        dear = self.store.add("Needs approval", "10.1234/dear", batch_id="partial",
+                              oa_check={"status": "not_oa"})
+        intake.create_batch(self.store, "partial", "default", [paid, dear])
+        intake.mark(self.store, "partial", "default", screening_done_at=stamp, confirmed_at=stamp,
+                    ai_auto={"confirmed": [paid], "ask": [dear]})
+        for n in range(intake.KEEP_BATCHES + 1):
+            batch_id = f"completed-{n}"
+            iid = self.store.add(f"Completed fictional paper {n}", f"10.1234/completed-{n}",
+                                 batch_id=batch_id, status="checked", done_via="oa", pdf=f"oa/{n}.pdf")
+            intake.create_batch(self.store, batch_id, "default", [iid])
+            intake.mark(self.store, batch_id, "default", screening_done_at=stamp)
+        newest = self.store.add("Newest", "10.1234/newest", batch_id="newest")
+        intake.create_batch(self.store, "newest", "default", [newest])
+
+        reopened = Store(self.temp.name)
+        batches = intake.public_batches(reopened.snapshot(), "default", {}, 100)
+        phases = {batch["id"]: batch["phase"] for batch in batches}
+        stored_ids = {batch["id"] for batch in reopened.snapshot()["batches"]}
+        self.assertNotIn("completed-0", stored_ids)
+        self.assertEqual(intake.KEEP_BATCHES, sum(bid.startswith("completed-") for bid in stored_ids))
+        self.assertEqual(intake.VISIBLE_COMPLETED_BATCHES, sum(phase == "done" for phase in phases.values()))
+        self.assertEqual("screening", phases["B1"])
+        self.assertEqual("awaiting_confirmation", phases["awaiting"])
+        self.assertEqual("monitoring", phases["monitoring"])
+        self.assertEqual("awaiting_confirmation", phases["partial"])
+        self.assertEqual("screening", phases["newest"])
+        client = MagicMock()
+        client.state.return_value = {"batches": batches}
+        result, code = kytdl.cmd_batch(client, SimpleNamespace(id="awaiting"))
+        self.assertEqual(kytdl.OK, code)
+        self.assertEqual("awaiting_confirmation", result["phase"])
+        self.assertEqual([waiting], [row["id"] for row in result["rows"]])
+        self.assertEqual(a, intake.next_screening(reopened))
+        rows = intake.prepare_confirm(reopened, "awaiting", [waiting], {waiting: 10}, 100, "default")
+        self.assertEqual([(waiting, 10)], [(item["id"], reward) for item, reward in rows])
+
+    def test_recover_orphaned_open_batches_without_recreating_authorization(self):
+        cfg = settings.validate_smart(dict(enabled=True, confirmed=True, auto_confirm_max=10))
+        self.store.update_preferences(**settings.smart_on({}, "default", cfg))
+        unconfirmed = self.store.add("Orphan awaiting approval", "10.1234/orphan", batch_id="orphan",
+                                     request_confirmed=False, oa_check={"status": "not_oa"})
+        screening = self.store.add("Orphan screening", "10.1234/screening", batch_id="screening")
+        approved = self.store.add("Orphan approved", "10.1234/approved", batch_id="approved", request_batch_id="approved",
+                                  request_confirmed=True, request_confirmed_at=NOW.isoformat(), request_reward=20,
+                                  oa_check={"status": "not_oa"})
+        completed = done_site("finished", batch_id="mixed", request_batch_id="mixed", request_confirmed=True,
+                              request_confirmed_at=NOW.isoformat(), request_reward=20)
+        self.store.add(**{key: value for key, value in completed.items() if key != "id"})
+        still_selectable = self.store.add("Mixed orphan awaiting approval", "10.1234/not-selected", batch_id="mixed",
+                                          oa_check={"status": "not_oa"})
+        self.store.add("Mixed account 1", "10.1234/mix1", batch_id="ambiguous", account_id="default")
+        self.store.add("Mixed account 2", "10.1234/mix2", batch_id="ambiguous", account_id="other")
+        self.store.add("Different original request", "10.1234/different", batch_id="mismatch", request_batch_id="unknown")
+        self.store.add("Old completed orphan", "10.1234/done", batch_id="old", done_via="oa", pdf="oa/finished.pdf")
+        agent = MagicMock()
+        pipeline = Pipeline(self.store, Accounts(self.temp.name), agent, start=False)
+        batches = {batch["id"]: batch for batch in self.store.snapshot()["batches"]}
+        self.assertEqual({"orphan", "screening", "approved", "mixed"}, set(batches))
+        phases = {batch["id"]: batch["phase"] for batch in intake.public_batches(self.store.snapshot(), "default", {}, 100)}
+        self.assertEqual("awaiting_confirmation", phases["mixed"])
+        self.assertTrue(all(batch["prompted"] and batch["origin"] == "recovered" for batch in batches.values()))
+        self.assertEqual([unconfirmed], batches["orphan"]["item_ids"])
+        self.assertEqual([], batches["orphan"]["confirmed_ids"])
+        self.assertEqual([approved], batches["approved"]["confirmed_ids"])
+        self.assertEqual(NOW.isoformat(), batches["approved"]["confirmed_at"])
+        self.assertEqual(screening, intake.next_screening(self.store))
+        self.assertTrue(self.store.get(approved)["request_confirmed"])
+        self.assertEqual(20, self.store.get(approved)["request_reward"])
+        pipeline._view = MagicMock(return_value=(self.store.snapshot()["items"], {"points": 100},
+                                                self.store.snapshot()["preferences"], True))
+        self.assertEqual([], pipeline.ai_auto_confirm())
+        self.assertFalse(self.store.get(unconfirmed)["request_confirmed"])
+        self.assertFalse(self.store.get(unconfirmed).get("request_mcp_auto_publish"))
+        self.assertFalse(self.store.get(still_selectable).get("request_confirmed"))
+        agent.enqueue.assert_not_called()
+        client = MagicMock()
+        snapshot = self.store.snapshot()
+        client.state.return_value = {"batches": intake.public_batches(snapshot, "default", {}, 100),
+                                     "items": snapshot["items"]}
+        rows, finished, batch_id = kytdl.track(client, "orphan", timeout=0, emit=MagicMock(), auto=10)
+        self.assertTrue(finished)
+        self.assertEqual("orphan", batch_id)
+        self.assertEqual([(unconfirmed, "needs_points", True)],
+                         [(item["id"], status, final) for item, status, final in rows])
+        reopened = Store(self.temp.name)
+        Pipeline(reopened, Accounts(self.temp.name), agent, start=False)
+        self.assertEqual(set(batches), {batch["id"] for batch in reopened.snapshot()["batches"]})
+        rows = intake.prepare_confirm(reopened, "orphan", [unconfirmed], {unconfirmed: 10}, 100, "default")
+        self.assertEqual([(unconfirmed, 10)], [(item["id"], reward) for item, reward in rows])
 
     def test_downloaded_oa_pending_review_is_not_marked_complete(self):
         iid = self.store.add("Open paper", "10.1234/open", account_id="default", batch_id="B2")

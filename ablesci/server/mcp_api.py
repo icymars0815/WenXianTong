@@ -15,7 +15,7 @@ from ablesci.papers import oa_fetch
 from ablesci.flow import settings as app_settings
 from ablesci.papers import zotero_bridge
 from ablesci.flow.core import doi_value, now, review_blockers, critical_title_difference
-from ablesci.flow.pipeline import stage_of, acquisition_state, gate, next_step, ai_review_task, PIPELINE_RULES_VERSION
+from ablesci.flow.pipeline import stage_of, acquisition_state, account_publish_gate, pending_answer, next_step, ai_review_task, PIPELINE_RULES_VERSION
 
 TOKEN_TTL = 300
 RENDER_MAX_PAGE = 3
@@ -147,8 +147,7 @@ class McpApi:
         if item.get("request_confirmed") is not True or stage not in ("queued", "submitted", "fulfilled", "awaiting_decision") or item.get("publish_blocked"):
             raise ValueError("仅已确认且无结果不确定或发布阻塞的求助可继续后台处理")
         self.store.update(item["id"], request_mcp_auto_publish=True)
-        items = [i for i in self.store.snapshot().get("items", []) if i.get("account_id", "default") == self.accounts.active_id]
-        blocked = gate(items, self.points(), item.get("request_reward"))
+        blocked = account_publish_gate(self.store.snapshot(), self.accounts.active_id)
         self.kick()
         return dict(ok=True, id=item["id"], queued=stage == "queued", continuing=True, stage=stage, gate=blocked,
                     plan=self.plan_for(item["id"]))
@@ -179,7 +178,6 @@ class McpApi:
         prefs = snap.get("preferences", {})
         active = self.accounts.active_id
         mine = [i for i in snap["items"] if i.get("source") != "demo" and i.get("account_id", "default") == active]
-        blocked = gate(mine, self.points())
         rows = []
         for i in mine:
             stage = stage_of(i)
@@ -208,7 +206,7 @@ class McpApi:
                 row = dict(kind="retry_scheduled", reason=note, next="nothing: retried automatically at %s" % i["publish_retry"].get("next_at"))
             if row:
                 rows.append(dict(row, id=i["id"], title=(i.get("title") or i.get("doi") or "")[:100], stage=stage,
-                                 blocks_new_requests=blocked.get("item_id") == i["id"]))
+                                 blocks_new_requests=pending_answer(i)))
         account = []
         monitor = self.monitor.public() if self.monitor else {}
         if monitor.get("login_required"):
@@ -412,15 +410,14 @@ class McpApi:
         b = v.get("bibliography") or {}
         retraction = v.get("retraction") or (item.get("metadata") or {}).get("retraction") or {}
         check = item.get("oa_check") or {}
-        mine = [i for i in self.store.snapshot().get("items", []) if i.get("account_id", "default") == self.accounts.active_id]
         stage = stage_of(item)
         automatic_pending = (app_settings.ai_takeover(self.store.snapshot().get("preferences", {}), self.accounts.active_id)
                              and stage in ("awaiting_decision", "oa_review") and ai_review_task(item) is None)
-        return dict(
+        result = dict(
             id=item["id"], title=item.get("title", ""), doi=item.get("doi", ""), stage=stage, has_pdf=path is not None,
             automatic_pending=automatic_pending,
             reference_check=item.get("reference_check"),
-            acquisition=acquisition_state(item, gate(mine, self.points(), item.get("request_reward"))),
+            acquisition=acquisition_state(item, account_publish_gate(self.store.snapshot(), self.accounts.active_id)),
             local_path=str(path) if path else "", original_filename=item.get("original_filename", ""), local_filename=item.get("local_filename", "") or (path.name if path else ""),
             size_bytes=path.stat().st_size if path else 0,
             verification=dict({k: v.get(k) for k in ("status", "reason", "title_score", "primary_dois", "pages", "title_text_order", "title_critical_tokens", "document_kind", "review_blockers", "version_marker", "verified_from", "markdown_path", "manifest_path", "markdown_sha256")},
@@ -429,6 +426,10 @@ class McpApi:
             version=item.get("archive_version") or check.get("version") or (item.get("ai_verification") or {}).get("document_version") or "",
             via=item.get("done_via") or ("website" if item.get("source") == "website" else ""),
             external_assist=item.get("external_assist") or [])
+        highspeed_payment = item.get("highspeed_payment")
+        if isinstance(highspeed_payment, dict):
+            result["highspeed_payment"] = {key: highspeed_payment.get(key) for key in ("status", "points")}
+        return result
 
     def do_text(self, body):
         from ablesci.papers.pdf_review import export_review

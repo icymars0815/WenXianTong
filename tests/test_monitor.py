@@ -134,6 +134,22 @@ class MonitorFlowTests(unittest.TestCase):
     def finish_sync(self, error=None):
         self.agent.on_done("sync", None, error)
 
+    def test_ambiguous_publish_notice_pauses_automatic_sync_but_allows_manual_sync(self):
+        self.put(waiting("a", 10))
+        self.store.update_account("default", site_gate=iso(-1), site_gate_ack_required=True)
+        self.monitor.next_due = T
+        self.assertIsNone(self.monitor.tick(T))
+        self.assertEqual([], self.agent.calls)
+        self.assertIsNone(self.monitor.public()["next_sync_at"])
+        self.monitor.sync_now()
+        self.assertEqual(["sync"], self.agent.calls)
+        self.store.update_account("default", last_sync_success_time=iso(0))
+        self.finish_sync()
+        self.agent.calls.clear()
+        self.monitor.next_due = T
+        self.assertEqual("sync", self.monitor.tick(T))
+        self.assertEqual(["sync"], self.agent.calls)
+
     def test_confirmed_mcp_work_does_not_raise_spurious_action_prompt(self):
         pending = waiting("a", 10, publish_action={"status": "attempted"},
                           request_confirmed=True, oa_check={"status": "needs_human"})

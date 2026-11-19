@@ -189,13 +189,14 @@ def is_journal(type_text=None, form_value=None):
 
 
 # ---- failures ----
+GATE_FAILURE_MESSAGE = "科研通提示有已收到的应助需先处理（采纳或驳回），已暂停发布，处理后再继续"
 FAILURES = (
     ("email_unverified", re.compile(r"邮箱.{0,12}(未验证|未激活|验证后)|(请|需).{0,6}验证.{0,6}邮箱|验证邮箱"),
      "科研通提示邮箱尚未验证。请先在科研通验证邮箱，再求助", False),
     ("rules_required", re.compile(r"(先|需|请).{0,8}学习.{0,10}(规则|须知)|求助须知.{0,12}(学习|阅读|考试|答题)|通过.{0,6}(规则|须知).{0,6}(考试|测试)"),
      "科研通要求先学习求助规则（须知）。请在科研通完成学习后再求助", False),
     ("gate", re.compile(r"(先|需|请|须).{0,8}(处理|采纳|驳回|确认).{0,12}(应助|求助)|(未|尚未|没有).{0,4}(处理|采纳|驳回).{0,10}(应助|求助)|(应助|求助).{0,10}(未处理|待处理|尚未处理)|已有.{0,6}应助.{0,10}(处理|采纳)"),
-     "科研通提示有已收到的应助需先处理（采纳或驳回），已暂停发布，处理后再继续", False),
+     GATE_FAILURE_MESSAGE, False),
     ("restricted", re.compile(r"受限"),
      "科研通提示账号受限，已暂停自动流程。请在科研通查看原因，处理后再开启", True),
     ("daily_limit", re.compile(r"(每日|每天|今日|今天).{0,10}(发布|求助).{0,10}(上限|已达|最多|限)|(发布|求助).{0,8}(次数|数量).{0,8}(上限|已达|超)"),
@@ -212,6 +213,16 @@ def classify_failure(text):
         if pattern.search(text):
             return dict(kind=kind, message=message, pause=pause)
     return None
+
+
+def is_publish_gate_notice(text):
+    """Only an informational refusal can be acknowledged without authorizing another action."""
+    text = str(text or "")
+    failure = classify_failure(text)
+    ambiguous = re.search(
+        r"仍然\s*提交|直接\s*提交|(?:点击|选择|是否|确认).{0,8}继续\s*(?:提交|发布|支付)|"
+        r"提高.{0,8}悬赏|继续.{0,8}扣|(?:没有|无|不存在).{0,5}(?:未处理|待处理).{0,5}(?:应助|求助)", text)
+    return failure is not None and failure["kind"] == "gate" and ambiguous is None
 
 
 PAGE_RESTRICTED = re.compile(r"(账号|账户|您的|你的)[^。\n]{0,12}受限|受限[^。\n]{0,6}(账号|账户)")

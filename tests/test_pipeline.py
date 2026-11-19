@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 from ablesci.website.accounts import Accounts
 from ablesci.server.app import make_server
 from ablesci.flow.core import Store
-from ablesci.flow.pipeline import (PIPELINE_RULES_VERSION, Pipeline, acquisition_state, gate, next_step, stage_of, tier, DONE, WAITING, FULFILLED)
+from ablesci.flow.pipeline import (PIPELINE_RULES_VERSION, Pipeline, acquisition_state, gate, next_step, stage_of, DONE, WAITING, FULFILLED)
 from ablesci.website.rejection_policy import REJECTION_RULES_VERSION
 from tests.helpers import AUTO, AgentHarness, FILE, MATCH, NOW, URL, deciding, fulfilled, item, queued, waiting
 
@@ -52,56 +52,57 @@ class StageTests(unittest.TestCase):
         self.assertEqual("submitted", stage_of(rejected))
 
 
-class TierGateTests(unittest.TestCase):
-    def test_tier(self):
-        self.assertEqual("single", tier(None))
-        self.assertEqual("single", tier(499))
-        self.assertEqual("batch", tier(500))
+class PublishGateTests(unittest.TestCase):
+    def test_balances_do_not_change_the_answer_gate(self):
+        for balance in (None, 10, 499, 500, 505, 510, 900):
+            with self.subTest(balance=balance):
+                account = dict(points=balance, last_sync_time=NOW.isoformat())
+                self.assertFalse(gate([waiting("w1"), waiting("w2")], account)["blocked"])
+                self.assertTrue(gate([fulfilled(), queued()], account)["blocked"])
+                self.assertTrue(gate([deciding()], account)["blocked"])
+                self.assertTrue(gate([fulfilled(status="downloading")], account)["blocked"])
+                self.assertTrue(gate([fulfilled(status="retrying")], account)["blocked"])
+                self.assertTrue(gate([fulfilled(status="attention", download_failure={"kind": "timeout"})], account)["blocked"])
+                prefs = dict(AUTO, oa_first=False)
+                opened = next_step([waiting("w1"), waiting("w2"), queued(request_reward=10)], account, prefs, NOW)
+                self.assertEqual("publish", opened["action"])
+                self.assertIn("没有待处理应助", opened["reason"])
 
-    def test_low_points_with_fulfilled_blocks(self):
-        result = gate([fulfilled(), queued()], 499)
-        self.assertTrue(result["blocked"])
-        self.assertEqual("f", result["item_id"])
-        self.assertTrue(gate([deciding()], None)["blocked"])
-        self.assertTrue(gate([fulfilled(status="downloading")], 10)["blocked"])
+    def test_every_answer_must_be_processed_and_a_new_answer_blocks_again(self):
+        first = deciding("first")
+        second = fulfilled("second", status="attention")
+        self.assertEqual("first", gate([first, second])["item_id"])
+        first["adopt_action"] = {"status": "confirmed"}
+        self.assertEqual("second", gate([first, second])["item_id"])
+        rejected = (NOW - timedelta(minutes=1)).isoformat()
+        second.update(status="rejected", rejected_at=rejected)
+        self.assertFalse(gate([first, second])["blocked"])
+        second["website_status_time"] = NOW.isoformat()
+        self.assertEqual("second", gate([first, second])["item_id"])
+        self.assertEqual("download", next_step([first, second, queued()], {}, dict(AUTO, oa_first=False), NOW)["action"])
 
-    def test_waiting_alone_does_not_block(self):
-        self.assertFalse(gate([waiting("w1"), waiting("w2")], 100)["blocked"])
+    def test_answer_in_download_backoff_still_holds_the_queue(self):
+        answer = fulfilled(status="retrying", download_retry={"next_at": (NOW + timedelta(minutes=2)).isoformat()})
+        planned = next_step([answer, queued()], dict(points=900), dict(AUTO, oa_first=False), NOW)
+        self.assertEqual(("wait", answer["id"], False), (planned["action"], planned["item_id"], planned["requires_user"]))
 
-    def test_high_points_never_block(self):
-        self.assertFalse(gate([fulfilled(), deciding("d2")], 500)["blocked"])
-
-
-class ProjectedPointsTests(unittest.TestCase):
-    def test_crossing_below_500_applies_single_rules(self):
-        self.assertEqual("single", tier(505, 10))
-        self.assertTrue(gate([fulfilled()], 505, 10)["blocked"])
-
-    def test_staying_above_500_is_open(self):
-        self.assertEqual("batch", tier(600, 50))
-        self.assertFalse(gate([fulfilled()], 600, 50)["blocked"])
-        self.assertFalse(gate([fulfilled()], 510, 10)["blocked"])      # exactly 500 after publishing is still batch
-
-    def test_next_step_uses_item_reward_and_text(self):
-        prefs = dict(pipeline_auto_publish=True, pipeline_rules_version=PIPELINE_RULES_VERSION, oa_first=False)
-        now = datetime(2026, 10, 20, 12, 0).astimezone()
-        blocked = next_step([item("f2", status="attention", source="website", website_status="待确认", assist_url="u", owned=True, request_confirmed=True), queued(request_reward=10)],
-                            dict(points=505), prefs, now)
-        self.assertEqual("wait_user", blocked["action"])
-        opened = next_step([queued(request_reward=50)], dict(points=600), prefs, now)
-        self.assertEqual("publish", opened["action"])
-        self.assertIn("发布后积分仍不低于 500", opened["reason"])
-        crossing = next_step([queued(request_reward=10)], dict(points=505), prefs, now)
-        self.assertIn("发布后积分将低于 500，按逐条求助规则处理", crossing["reason"])
-
-    def test_site_gate_hold_waits_until_a_newer_sync(self):
-        prefs = dict(pipeline_auto_publish=True, pipeline_rules_version=PIPELINE_RULES_VERSION, oa_first=False)
-        now = datetime(2026, 10, 20, 12, 0).astimezone()
-        hold = "2026-10-20T11:50:00+00:00"
-        step_ = next_step([queued()], dict(site_gate=hold, last_sync_time=hold), prefs, now)
+    def test_site_gate_hold_waits_until_successful_sync(self):
+        prefs = dict(AUTO, oa_first=False)
+        hold = (NOW - timedelta(minutes=1)).isoformat()
+        later = NOW.isoformat()
+        account = dict(site_gate=hold, last_sync_time=hold)
+        self.assertEqual("sync", next_step([queued()], account, prefs, NOW)["action"])
+        account["last_sync_time"] = later
+        self.assertTrue(gate([], account)["blocked"])
+        step_ = next_step([queued()], account, prefs, NOW)
         self.assertEqual(("wait_user", True), (step_["action"], step_["requires_user"]))
-        later = next_step([queued()], dict(site_gate=hold, last_sync_time="2026-10-20T11:55:00+00:00"), prefs, now)
-        self.assertEqual("publish", later["action"])
+        account["site_gate_ack_required"] = True
+        account["last_sync_time"] = hold
+        step_ = next_step([waiting(), queued()], account, prefs, NOW)
+        self.assertEqual(("wait_user", True), (step_["action"], step_["requires_user"]))
+        self.assertIn("手动同步", step_["reason"])
+        account["last_sync_success_time"] = later
+        self.assertEqual("publish", next_step([queued()], account, prefs, NOW)["action"])
 
 
 class AttentionIsolationTests(unittest.TestCase):
@@ -201,7 +202,7 @@ class NextStepTests(unittest.TestCase):
         result = self.plan([queued()], prefs=AUTO)
         self.assertEqual(("publish", False, "q"), (result["action"], result["requires_user"], result["item_id"]))
 
-    def test_publish_is_gated_below_500(self):
+    def test_answer_is_handled_before_publication_at_any_balance(self):
         # a fulfilled answer is handled first (download), never a new publish
         self.assertEqual("download", self.plan([fulfilled(), queued()], dict(points=100), AUTO)["action"])
         self.assertEqual("download", self.plan([fulfilled(), queued()], dict(points=900), AUTO)["action"])
@@ -271,7 +272,6 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual("publish", pipeline.tick_mcp_authorized(NOW)["action"])
         self.assertEqual([("publish", first)], self.agent.calls)
         self.agent.calls.clear()
-        self.store.update_account("default", points=288)
         self.store.add("Answer", "10.1234/c", account_id="default", source="website", owned=True,
                        assist_url=URL, website_status="待确认")
         self.assertIsNone(pipeline.tick_mcp_authorized(NOW))
@@ -294,21 +294,47 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual("download", pipeline.tick_mcp_authorized(NOW)["action"])
         self.assertEqual([("download", target)], self.agent.calls)
 
-    def test_unrelated_answer_does_not_block_high_balance_but_still_blocks_low_balance(self):
+    def test_mcp_waits_for_every_own_answer_and_ignores_other_accounts(self):
         pipeline = self.make()
         pipeline.publish_limiter = MagicMock()
         pipeline.publish_limiter.wait_seconds.return_value = 0
         self.store.update_preferences(oa_first=False, mcp_website_actions=True, mcp_actions_account="default")
-        self.store.add("Unrelated", "10.1234/x", account_id="default", source="website", owned=True,
-                       assist_url=URL, website_status=FULFILLED[0])
+        first = self.store.add("First answer", "10.1234/first", account_id="default", source="website", owned=True,
+                               assist_url=URL + "first", website_status=FULFILLED[0])
+        second = self.store.add("Second answer", "10.1234/second", account_id="default", source="website", owned=True,
+                                assist_url=URL + "second", website_status=FULFILLED[0], status="attention",
+                                download_failure={"kind": "timeout"})
+        self.store.add("Another account's answer", "10.1234/other", account_id="other", source="website",
+                       owned=True, assist_url=URL + "foreign", website_status=FULFILLED[0])
         target = self.store.add("Authorized", "10.1234/y", account_id="default", request_confirmed=True,
                                 request_mcp_auto_publish=True, request_reward=10)
-        self.store.update_account("default", points=600)
+        for balance in (None, 499, 500, 900):
+            self.store.update_account("default", points=balance, last_sync_time=NOW.isoformat())
+            self.assertIsNone(pipeline.tick_mcp_authorized(NOW))
+        self.store.update(first, adopt_action={"status": "confirmed"})
+        self.assertIsNone(pipeline.tick_mcp_authorized(NOW))
+        self.assertEqual([], self.agent.calls)
+        self.store.update(second, status="rejected", rejected_at=NOW.isoformat())
         self.assertEqual("publish", pipeline.tick_mcp_authorized(NOW)["action"])
         self.assertEqual([("publish", target)], self.agent.calls)
         self.agent.calls.clear()
-        self.store.update_account("default", points=100)
-        self.assertIsNone(pipeline.tick_mcp_authorized(NOW))
+        self.store.update(target, source="website", owned=True, assist_url=URL + "new", website_status=WAITING[0])
+        another = self.store.add("Another authorized request", "10.1234/z", request_confirmed=True,
+                                 request_mcp_auto_publish=True, request_reward=10)
+        self.store.update_account("default", points=None)
+        self.assertEqual("publish", pipeline.tick_mcp_authorized(NOW)["action"])
+        self.assertEqual([("publish", another)], self.agent.calls)
+
+    def test_execute_rechecks_known_answer_before_enqueueing_publish(self):
+        pipeline = self.make()
+        self.store.update_preferences(oa_first=False, **AUTO)
+        self.store.update_account("default", points=900, last_sync_time=NOW.isoformat())
+        target = self.store.add("Authorized", "10.1234/ready", request_confirmed=True)
+        planned = pipeline.plan(NOW, local=False)[3]
+        self.assertEqual(("publish", target), (planned["action"], planned["item_id"]))
+        self.store.add("Arrived after planning", "10.1234/late", "website", owned=True,
+                       assist_url=URL + "late", website_status=FULFILLED[0])
+        self.assertFalse(pipeline.execute(planned))
         self.assertEqual([], self.agent.calls)
 
     def test_enabled_resets_on_restart(self):
@@ -420,17 +446,22 @@ class ArchiveAndActionTests(AgentHarness, unittest.TestCase):
         item_id = self.store.add("New", "10.1234/new", account_id="default", metadata_ref=dict(title="New"))
         with self.assertRaises(ValueError):
             self.agent.publish(item_id)
+        self.agent.goto.assert_not_called()
         self.page.goto.assert_not_called()
         self.assertIsNone(self.store.get(item_id).get("publish_action"))
 
-    def test_publish_rechecks_points_on_page(self):
-        self.store.update_account(account_id="default", points=900)   # stale; page says 640 -> still batch
-        self.store.add("Answer", "", source="website", account_id="default", owned=True, assist_url=URL + "z", website_status=FULFILLED[0])
+    def test_publish_detects_answer_observed_while_checking_reference(self):
+        self.store.update_account(account_id="default", points=900)
         item_id = self.store.add("New", "10.1234/new", account_id="default", metadata_ref=dict(title="New"))
-        self.body.inner_text.return_value = "当前拥有 120 积分"
-        with patch.object(self.agent, "require_verified_reference", return_value="New"), self.assertRaises(ValueError):
-            self.agent.publish(item_id)   # page shows <500 so the gate closes before any click
-        self.assertEqual(120, self.store.snapshot()["account_metrics"]["default"]["points"])
+
+        def verify(*_):
+            self.store.add("Answer", "", source="website", account_id="default", owned=True,
+                           assist_url=URL + "z", website_status=FULFILLED[0])
+            return "New"
+
+        with patch.object(self.agent, "require_verified_reference", side_effect=verify), self.assertRaisesRegex(ValueError, "已收到的应助"):
+            self.agent.publish(item_id)
+        self.agent.goto.assert_not_called()
         self.assertIsNone(self.store.get(item_id).get("publish_action"))
 
     def test_sync_reads_points_when_present(self):
@@ -491,12 +522,26 @@ class PipelineApiTests(unittest.TestCase):
         pipe = state["pipeline"]
         self.assertEqual({"enabled", "auto_publish", "auto_adopt", "sync_minutes", "rules_version", "points", "tier", "gate",
                           "next_step", "last_tick", "oa_first", "oa_challenge_mode", "oa_running", "session", "core_key_configured", "batch_pending", "restart_notice"}, set(pipe))
-        self.assertEqual((False, False, False, 10, PIPELINE_RULES_VERSION, None, "single"),
+        self.assertEqual((False, False, False, 10, PIPELINE_RULES_VERSION, None, "batch"),
                          (pipe["enabled"], pipe["auto_publish"], pipe["auto_adopt"], pipe["sync_minutes"], pipe["rules_version"], pipe["points"], pipe["tier"]))
         self.assertEqual({"blocked", "item_id", "reason"}, set(pipe["gate"]))
         self.assertEqual({"action", "item_id", "label", "requires_user", "reason"}, set(pipe["next_step"]))
         self.assertEqual("oa_fetch", pipe["next_step"]["action"])
         self.assertIn("workflow", state["items"][0])
+
+    def test_state_holds_each_queued_request_at_high_balance(self):
+        self.server.store.update_account("default", points=900)
+        self.server.store.add("Other account", "10.1234/other", "website", account_id="other", owned=True,
+                              assist_url=URL + "other", website_status=FULFILLED[0])
+        target = self.server.store.add("Authorized", "10.1234/ready", request_confirmed=True)
+        self.assertFalse(self.state()["pipeline"]["gate"]["blocked"])
+        answer = self.server.store.add("Answer ready", "10.1234/answer", "website", owned=True,
+                                       assist_url=URL + "answer", website_status=FULFILLED[0])
+        state = self.state()
+        self.assertEqual(("blocked", False, False), (state["pipeline"]["tier"], state["pipeline"]["batch_pending"], state["publish"]["batch_pending"]))
+        self.assertEqual(answer, state["pipeline"]["gate"]["item_id"])
+        queued = next(item for item in state["items"] if item["id"] == target)
+        self.assertEqual(("blocked", answer), (queued["acquisition"]["code"], queued["acquisition"]["blocking_item_id"]))
 
     def test_validation(self):
         for payload in ({}, {"enabled": "yes"}, {"enabled": 1}, {"auto_publish": None}, {"sync_minutes": 4}, {"sync_minutes": 121},
@@ -549,6 +594,8 @@ class PipelineApiTests(unittest.TestCase):
         self.assertEqual([], calls)
         self.post("browser", {"action": "adopt", "id": deciding_id, "confirmed": True})
         self.bad("browser", {"action": "publish", "id": local})                              # publish spends points: confirmation required
+        self.bad("browser", {"action": "publish", "id": local, "confirmed": True})           # known answer still awaiting adoption
+        self.server.store.update(deciding_id, adopt_action={"status": "confirmed"})
         self.post("browser", {"action": "publish", "id": local, "confirmed": True})
         self.assertEqual([("adopt", deciding_id, None), ("publish", local, None)], calls)
 

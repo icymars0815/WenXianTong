@@ -276,6 +276,12 @@ class CliTests(unittest.TestCase):
             code = kytdl.main(list(argv) + ["--json"], client)
         return code, json.loads(out.getvalue())
 
+    def test_status_separates_spent_and_pending_points(self):
+        client = FakeClient()
+        client.smart.update(spent_today=8, pending_today=2)
+        code, data = self.run_cli(client, "ai", "status")
+        self.assertEqual((0, 8, 2), (code, data["spent_today"], data["pending_today"]))
+
     def test_on_needs_confirmation_and_shows_the_rules(self):
         client = FakeClient()
         code, data = self.run_cli(client, "ai", "on", "--auto-max", "10")
@@ -381,23 +387,6 @@ class ScanTests(unittest.TestCase):
         item = self.deciding("d", website_status="已完结", status="adopted", adopt_action=dict(status="confirmed"))
         self.monitor.scan([item])
         self.assertNotIn("download_ok", self.kinds())
-
-
-class FeeBookkeepingTests(unittest.TestCase):
-    def agent(self, points, minutes_ago):
-        from ablesci.website.agent_download import DownloadMixin
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        holder = DownloadMixin()
-        holder.store, holder.accounts = Store(temp.name), MagicMock(active_id="default")
-        synced = (datetime.now().astimezone() - timedelta(minutes=minutes_ago)).isoformat()
-        holder.store.update_account("default", points=points, last_sync_time=synced)
-        return holder
-
-    def test_fresh_balance_well_above_500_is_free(self):
-        self.assertTrue(self.agent(952, 1).recent_balance_at_least(510))
-        self.assertFalse(self.agent(952, 30).recent_balance_at_least(510))   # stale sync
-        self.assertFalse(self.agent(505, 1).recent_balance_at_least(510))    # too close to 500
 
 
 class CliFlowTests(unittest.TestCase):

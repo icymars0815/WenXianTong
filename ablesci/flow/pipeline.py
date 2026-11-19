@@ -22,7 +22,6 @@ DONE = ("已完结", "已采纳", "已关闭", "关闭")
 WAITING = ("求助中",)      # 科研通 "我的求助" filter: 全部/求助中/待确认/已完结/已关闭
 FULFILLED = ("待确认",)
 GATE_STAGES = ("fulfilled", "downloading", "awaiting_decision")
-POINTS_BATCH = 500
 GATE_TEXT = "需先处理已收到的应助，才能继续求助"
 
 
@@ -48,6 +47,8 @@ def stage_of(item):
     status, site = item.get("status"), (item.get("website_status") or "").strip()
     actions = [(item.get(k) or {}).get("status") for k in ("publish_action", "adopt_action", "reject_action")]
     published = actions[0] == "confirmed"
+    if actions[1] == "confirmed" or site in DONE:
+        return "done"
     if status == "attention" or any(a in ("attempted", "uncertain") for a in actions):
         return "attention"
     if site and site not in DONE + WAITING + FULFILLED:
@@ -58,9 +59,10 @@ def stage_of(item):
         return "oa_review"   # open-access file whose identity check was not a full match: waits for the user, blocks nothing
     if status == "downloading":
         return "downloading"
-    if actions[1] == "confirmed" or site in DONE:
-        return "done"
     website = item.get("source") == "website" and item.get("owned") and item.get("assist_url")
+    if status == "rejected" and item.get("rejected_at") and website:
+        fresh = _later(item.get("website_status_time"), item["rejected_at"])
+        return "fulfilled" if fresh and site in FULFILLED else "submitted"
     if item.get("pdf") and website and actions[2] != "confirmed":
         return "awaiting_decision"
     if item.get("rejected_at") and website:
@@ -90,24 +92,6 @@ def retry_waiting(item, when):
 def retry_due_items(items, when):
     return [i for i in sorted(items, key=lambda i: i.get("created", "")) if i.get("status") == "retrying"
             and stage_of(i) == "fulfilled" and not retry_waiting(i, when)]
-
-
-def _is_int(value):
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def projected_points(points, reward=None):
-    """Balance right after publishing a request with this reward (the reward is deducted at publish time).
-    Unknown points stay None; an unknown/invalid reward subtracts nothing (callers pass the real one when planning a publish)."""
-    if not _is_int(points):
-        return None
-    return points - reward if _is_int(reward) and reward > 0 else points
-
-
-def tier(points, reward=None):
-    """'batch' (back-to-back submissions allowed) only when the balance AFTER this publish is still >= 500."""
-    after = projected_points(points, reward)
-    return "single" if after is None or after < POINTS_BATCH else "batch"
 
 
 # publish_stop kinds that describe the account or the whole site, not one paper: they keep holding every publish.
@@ -149,19 +133,46 @@ def item_reward(item, prefs, points):
     return item.get("request_reward") or intake.default_reward(prefs, points)
 
 
-def gate(items, points, reward=None):
-    if tier(points, reward) == "batch":
-        return dict(blocked=False, item_id=None, reason="")
+def pending_answer(item):
+    """A known answer for an owned request still needs a decision, even after a local download failure."""
+    if item.get("source") != "website" or not item.get("owned"):
+        return False
+    status = (item.get("website_status") or "").strip()
+    if status in DONE or (item.get("adopt_action") or {}).get("status") == "confirmed":
+        return False
+    stage = stage_of(item)
+    # The listing can still show the answer just rejected. A newer arrival or a new local transfer reopens the gate.
+    if item.get("rejected_at") and (status not in FULFILLED or not _later(item.get("website_status_time"), item["rejected_at"])):
+        return item.get("status") != "rejected" and (
+            stage == "downloading" or bool(item.get("pdf") or item.get("download_file_url")))
+    if status in FULFILLED or stage in GATE_STAGES:
+        return True
+    return stage == "attention" and bool(
+        item.get("pdf") or item.get("download_file_url") or item.get("download_attempts") or item.get("download_failure"))
+
+
+def site_gate_ack_pending(account):
+    return bool(account.get("site_gate_ack_required") and account.get("site_gate")
+                and not _later(account.get("last_sync_success_time"), account["site_gate"]))
+
+
+def gate(items, account=None):
     for item in items:
-        stage = stage_of(item)
-        # An answer that arrived but is unusable sits in 'attention'; 科研通 still wants it handled first.
-        answered = (stage == "attention" and item.get("source") == "website" and item.get("website_status") not in DONE and (
-            item.get("website_status") in FULFILLED or item.get("pdf") or item.get("download_file_url") or item.get("download_attempts")))
-        if stage in GATE_STAGES or answered:
-            return dict(blocked=True, item_id=item["id"],
-                        reason=GATE_TEXT + "（请先处理《" + item.get("title", "")[:40] + "》）")
+        if pending_answer(item):
+            return dict(blocked=True, item_id=item["id"], reason=GATE_TEXT + "（请先处理" + _title(item) + "）")
+    account = account or {}
+    if account.get("site_gate") and not _later(account.get("last_sync_success_time"), account["site_gate"]):
+        if site_gate_ack_pending(account):
+            reason = "请在科研通确认提示，处理应助后手动同步"
+        else:
+            reason = account.get("site_gate_sync_issue") or "科研通已拒绝本次提交，请同步最新状态"
+        return dict(blocked=True, item_id=None, reason=GATE_TEXT + "（" + reason + "）")
     return dict(blocked=False, item_id=None, reason="")
 
+
+def account_publish_gate(data, account_id):
+    items = (item for item in data["items"] if item.get("account_id", "default") == account_id)
+    return gate(items, data.get("account_metrics", {}).get(account_id, {}))
 
 def acquisition_state(item, blocked_gate=None):
     """Describe progress without treating an OA failure or site block as final acquisition failure.
@@ -388,7 +399,7 @@ def next_step(items, account, prefs, now, session=True, local=True):
     if ready:
         return step("download", ready[0], "下载应助文件", False, _title(ready[0]) + "已有应助文件")
     if pending:
-        return step("wait_user", pending[0], "待采纳或驳回", True, "请采纳或驳回" + _title(pending[0]) + "，才能继续受限制的求助")
+        return step("wait_user", pending[0], "待采纳或驳回", True, "请采纳或驳回" + _title(pending[0]) + "，处理完已收到的应助后可继续发布求助")
     if local:
         # The actual scheduler also runs this independently while site actions are blocked.
         found = next_local_step(items, prefs)
@@ -401,18 +412,18 @@ def next_step(items, account, prefs, now, session=True, local=True):
         if waiting_site:
             return step("wait_user", waiting_site[0], "未登录科研通（可选）", True,
                         NO_SESSION_NOTE if waiting_site[0] in queued_now else "未检测到科研通登录状态，登录并同步后继续")
-    if of("submitted"):
-        try:
-            minutes = int(prefs.get("pipeline_sync_minutes", 10))
-        except (TypeError, ValueError):
-            minutes = 10
-        last = _time(account.get("last_sync_time"))
-        try:
-            due = last is None or (now - last).total_seconds() >= minutes * 60
-        except TypeError:
-            due = True
-        if due:
-            return step("sync", None, "同步求助状态", False, "距上次同步已超过 %d 分钟" % minutes)
+    try:
+        minutes = int(prefs.get("pipeline_sync_minutes", 10))
+    except (TypeError, ValueError):
+        minutes = 10
+    last_sync = _time(account.get("last_sync_time"))
+    try:
+        due = last_sync is None or (now - last_sync).total_seconds() >= minutes * 60
+    except TypeError:
+        due = True
+    pending_ack = site_gate_ack_pending(account)
+    if of("submitted") and due and not pending_ack:
+        return step("sync", None, "同步求助状态", False, "距上次同步已超过 %d 分钟" % minutes)
     account_wide = [i for i in bad if blocks_all_publishing(i, now)]
     if account_wide:
         return step("wait_user", account_wide[0], "需处理", True, _title(account_wide[0]) + "的问题影响整个账户，已暂停其余发布："
@@ -427,21 +438,15 @@ def next_step(items, account, prefs, now, session=True, local=True):
     if queued:
         item = queued[0]
         reward = item_reward(item, prefs, points)
-        hold = _time(account.get("site_gate"))
-        if hold:
-            synced = _time(account.get("last_sync_time"))
-            try:
-                fresh = bool(synced and synced > hold)
-            except TypeError:
-                fresh = False
-            if not fresh:   # the site itself said an answered request must be handled first; re-check after the next sync
-                if of("submitted") or of("fulfilled"):
-                    return step("sync", None, "同步求助状态", False, "科研通提示需先处理已收到的应助，先同步最新状态")
-                return step("wait_user", item, "需先处理已收到的应助", True, GATE_TEXT + "（科研通已拒绝本次提交，请在科研通处理后同步）")
-        blocked = gate(items, points, reward)
+        blocked = gate(items, account)
         if blocked["blocked"]:
-            # Point at the answer that has to be handled: that is where the person (or adopt/reject) must act.
-            holder = next((i for i in items if i["id"] == blocked["item_id"]), item)
+            holder = next((i for i in items if i["id"] == blocked["item_id"]), None)
+            if holder is None:
+                if not pending_ack and (due or not _later(account.get("last_sync_time"), account.get("site_gate"))):
+                    return step("sync", None, "同步求助状态", False, blocked["reason"])
+                return step("wait_user", item, "需先处理已收到的应助", True, blocked["reason"])
+            if retry_waiting(holder, now):
+                return step("wait", holder, "等待重试下载应助", False, blocked["reason"])
             return step("wait_user", holder, "需先处理已收到的应助", True, blocked["reason"])
         over = app_settings.cap_block(prefs, account, app_settings.pending_cost(item, reward), now)
         if over:
@@ -450,7 +455,7 @@ def next_step(items, account, prefs, now, session=True, local=True):
             if item.get("status") == "prepared":
                 return step("wait_user", item, "等待发布", True, "表单已填写，请在求助页面确认并发布" + _title(item))
             return step("prepare", item, "填写求助表单（不发布）", True, "自动求助未开启，表单填写后由用户自行发布")
-        return step("publish", item, "发布求助", False, ("发布后积分将低于 500，按逐条求助规则处理" if tier(points, reward) == "single" else "发布后积分仍不低于 500，可连续提交") + "：" + _title(item))
+        return step("publish", item, "发布求助", False, "当前没有待处理应助，按授权发布" + _title(item))
     if bad:
         # Per-paper problems no longer hold the other requests; they are reported once nothing else can run.
         return attention_step()
@@ -466,10 +471,13 @@ def next_step(items, account, prefs, now, session=True, local=True):
 class Pipeline:
     """Daemon scheduler. Enabled flag lives in preferences but is always reset to False on construction."""
     INTERVAL = 30
+    LIBRARY_RETRY_SECONDS = 300
     PASSIVE = {"wait", "wait_user", "idle"}
 
     def __init__(self, store, accounts, agent, interval=None, start=True, publish_limiter=None):
+        from ablesci.flow import intake
         self.store, self.accounts, self.agent = store, accounts, agent
+        intake.recover_missing_batches(store)
         self.publish_limiter = publish_limiter or PublishLimiter.for_store(store)
         self.interval = interval or self.INTERVAL
         self.last_tick = None
@@ -573,16 +581,19 @@ class Pipeline:
             item = self.store.get(iid) or {}
             if not item.get("library_archive_pending"):
                 continue
+            conflict = False
             try:
-                local_library.archive(self.store.root, item)
+                archived = local_library.archive(self.store.root, item)
             except (OSError, ValueError) as exc:
-                # A locked index or unavailable disk should not stall the next item or the queue.
-                if iid not in self._library_retry:
-                    self.store.event("本地文献库归档未完成，文件仍可从任务获取：" + (item.get("title") or "")[:40],
-                                     item_id=iid, kind="library")
+                archived = None
+                conflict = isinstance(exc, local_library.ArchiveConflict)
                 applog.record(self.store, "library", "archive", exc, item_id=iid)
-                if not isinstance(exc, local_library.ArchiveConflict):
-                    self._library_retry[iid] = time.monotonic() + 300
+            if archived is None:
+                if iid not in self._library_retry:
+                    self.store.event("本地文献库归档未完成：" + (item.get("title") or "")[:40], item_id=iid, kind="library")
+                # A missing or changed source can recover. A known archive conflict requires manual resolution.
+                if not conflict:
+                    self._library_retry[iid] = time.monotonic() + self.LIBRARY_RETRY_SECONDS
                     continue
             with self.store.lock:
                 current = self.store.get(iid) or {}
@@ -697,7 +708,7 @@ class Pipeline:
                     or item.get("source") != "website" or not item.get("owned") or item.get("pdf")
                     or item.get("website_status") not in FULFILLED or item.get("status") != "attention"
                     or any((item.get(k) or {}).get("status") in ("attempted", "uncertain") for k in ("publish_action", "adopt_action", "reject_action"))
-                    or app_settings.cap_block(prefs, account, app_settings.pending_cost(item))):
+                    or app_settings.cap_block(prefs, account, app_settings.incremental_pending_cost(item, account))):
                 continue
             self.store.update(item["id"], status="published", download_failure=None, download_retry=None,
                               spending_wait=None, note="用户调整额度或跨日后，已恢复已应助文件的下载")
@@ -847,16 +858,13 @@ class Pipeline:
                                "已通过身份和书目核验" if _auto_adopt_ok(target, settings) else
                                "AI 读取 PDF 后确认 DOI 与标题一致" if ai_adopt_ok(target) else "本地核对：标题与书目吻合")
                 return planned if self.execute_mcp(planned) else None
-            # Preserve all answers for the actual points gate. If the gate is open, however,
-            # unrelated answers should not preempt an otherwise authorized queued request.
+            # Keep every account answer in view, even when this call cannot act on that particular answer.
             relevant = [i for i in items if stage_of(i) != "queued" or i["id"] == target["id"]]
-            if state == "queued" and not gate(items, account.get("points"), item_reward(target, settings, account.get("points")))["blocked"]:
-                relevant = [i for i in relevant if i["id"] == target["id"] or stage_of(i) not in ("fulfilled", "awaiting_decision")]
             planned = next_step(relevant, account, settings, current_time, session=session, local=False)
             action = planned.get("action")
             if action in ("publish", "download", "adopt") and planned.get("item_id") == target["id"]:
                 return planned if self.execute_mcp(planned) else None
-            if action == "sync" and stage_of(target) == "submitted":
+            if action == "sync":
                 return planned if self.execute_mcp(planned) else None
         return None
 
@@ -1077,8 +1085,11 @@ class Pipeline:
         if planned["action"] == "oa_fetch":
             self.oa_start(planned["item_id"])
             return True
-        if planned["action"] == "publish" and self.publish_limiter.wait_seconds() > 0:
-            return False   # publish spacing (>= 60 s) or the hourly cap: the pipeline just waits
+        if planned["action"] == "publish":
+            if account_publish_gate(self.store.snapshot(), self.accounts.active_id)["blocked"]:
+                return False
+            if self.publish_limiter.wait_seconds() > 0:
+                return False   # publish spacing (>= 60 s) or the hourly cap: the pipeline just waits
         if planned.get("mcp_authorized"):
             self.agent.enqueue(planned["action"], planned["item_id"],
                                {"mcp_scope": {"account_id": self.accounts.active_id,

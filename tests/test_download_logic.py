@@ -185,7 +185,7 @@ class EarlyHighspeedTests(unittest.TestCase):
         item = self.store.get(self.item)
         self.assertEqual("early_eta", item["download_attempts"][0]["reason"])
         self.assertEqual(0, int(item.get("normal_failures") or 0))
-        self.assertEqual(1, len(item["highspeed_paid"]))                      # charged-once record written before the click
+        self.assertEqual("confirmed", item["highspeed_paid"][0]["status"])
         self.assertEqual([1, 2, 3], list(spy.call_args.args[0]))               # still through highspeed_allowed
 
     def test_not_twice_as_fast_keeps_trying_free_lines(self):

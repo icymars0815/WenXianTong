@@ -214,7 +214,8 @@ class HighspeedTries(Harness):
 
     def test_force_mode_later_tries_are_not_charged(self):
         self.store.update_preferences(download_highspeed="force")
-        self.store.update(self.item, highspeed_paid=[dict(file_id="FILE1", time="t", charged=True, mode="force")], highspeed_clicks=1)
+        self.store.update(self.item, highspeed_paid=[dict(file_id="FILE1", time="t", charged=True, mode="force", status="confirmed")],
+                          highspeed_clicks=1)
         self.outcomes = ["stalled", "stalled", "stalled", "stalled"]
         with self.assertRaises(ValueError):
             self.agent.download(self.item)

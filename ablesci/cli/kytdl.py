@@ -118,7 +118,7 @@ def cmd_status(client, args):
     m = st.get("monitor") or {}
     return dict(running=True, needs_user=needs_user(client, st), points=((st.get("account") or {}).get("points")), version=(st.get("about") or {}).get("version"), papers=len(st["items"]), busy=bool(st.get("busy") or st.get("waiting")),
                 active_account_id=st.get("active_account_id"), mcp_website_actions=bool((st.get("preferences") or {}).get("mcp_website_actions")),
-                pending_ai_review=pending_ai_review(client),
+                pending_ai_review=pending_ai_review(client), publish_gate=(st.get("pipeline") or {}).get("gate"),
                 monitor=dict(enabled=m.get("enabled"), next_sync_at=m.get("next_sync_at"), last_sync_at=m.get("last_sync_at"), login_required=m.get("login_required"),
                              interval_seconds=m.get("interval_seconds") or m.get("interval"), band=m.get("band"), reason=m.get("reason")),
                 batches=[dict(id=b["id"], phase=b["phase"], current_step=b.get("current_step"), total=b["total"]) for b in st.get("batches", [])[:5]]), OK
@@ -242,6 +242,8 @@ def cmd_wait(client, args):
 
 def cmd_result(client, args):
     reply = client.post("/api/mcp/result", {"id": args.id})
+    if (reply.get("highspeed_payment") or {}).get("status") == "uncertain":
+        reply = dict(reply, payment_note="高速费用待核实，安排下一笔付费操作时请参考 status 的额度。")
     if reply.get("automatic_pending"):
         return dict(reply, ok=True, pending=True, needs_decision=False), OK
     if reply.get("stage") in ("awaiting_decision", "oa_review"):
@@ -318,7 +320,8 @@ def ai_view(st):
     sm = (st.get("settings") or {}).get("smart") or {}
     return dict(ai_takeover=bool((st.get("settings") or {}).get("ai_takeover")), smart_mode=bool(sm.get("enabled")),
                 auto_confirm_max=sm.get("auto_confirm_max", 0), daily_cap=sm.get("daily_cap"), reserve=sm.get("reserve"),
-                spent_today=sm.get("spent_today", 0), raise_max=sm.get("raise_max"))
+                spent_today=sm.get("spent_today", 0), pending_today=sm.get("pending_today", 0),
+                raise_max=sm.get("raise_max"))
 
 
 def cmd_ai(client, args):
@@ -409,7 +412,7 @@ def get_row(item, batch, first_decision, now, auto=0):
         return ("needs_check", True) if now - first_decision.setdefault(item["id"], now) >= DECISION_GRACE else ("adopting", False)
     if stage == "queued" and not item.get("request_confirmed"):
         if batch and batch.get("phase") == "awaiting_confirmation":
-            if auto and not batch.get("ai_auto") and (item.get("request_reward") or 10) <= auto:
+            if auto and not (batch.get("ai_auto") or batch.get("prompted")) and (item.get("request_reward") or 10) <= auto:
                 return "screening", False   # the background confirms it within a pass (it was reported too early before)
             return "needs_points", True
         if batch and batch.get("phase") == "done":
@@ -754,8 +757,7 @@ def cmd_resolve(client, args):
 
 
 def cmd_retry(client, args):
-    """Download an answered 科研通 file again after the download stopped (status download_failed).
-    Spends nothing new by itself: a high-speed fee is charged once per file and the app's limits still apply."""
+    """Retry an answered file. Potential high-speed charges are checked against the current spending limits."""
     item = next((i for i in client.state().get("items") or [] if i["id"] == args.id), None)
     if not item:
         return dict(ok=False, error="未找到条目：" + args.id), BUSINESS

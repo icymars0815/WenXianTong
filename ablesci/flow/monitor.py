@@ -9,7 +9,7 @@ from datetime import datetime
 from ablesci.website.browser_agent import SessionExpired
 from ablesci.flow.notifications import Notifier
 from ablesci.flow import settings as app_settings
-from ablesci.flow.pipeline import FULFILLED, PIPELINE_RULES_VERSION, _auto_adopt_ok, ai_adopt_ok, ai_review_task, local_match_ok, has_session, stage_of, retry_due_items
+from ablesci.flow.pipeline import FULFILLED, PIPELINE_RULES_VERSION, _auto_adopt_ok, ai_adopt_ok, ai_review_task, local_match_ok, has_session, stage_of, retry_due_items, site_gate_ack_pending
 
 MONITOR_DEFAULTS = dict(enabled=False, hot_enabled=True, hot_fast_seconds=30, hot_fast_min=5, normal_min=10)
 MONITOR_RANGES = dict(hot_fast_seconds=(20, 120), hot_fast_min=(1, 15), normal_min=(10, 60))
@@ -207,12 +207,15 @@ class Monitor:
         now = self.clock()
         takeover = self.takeover(snapshot.get("preferences", {}))
         choice = choose_interval(items, snapshot.get("preferences", {}), now, self.failures, takeover)
-        due = self.next_due if (cfg["enabled"] or takeover) and not self.login_required else None
+        account = snapshot.get("account_metrics", {}).get(self.accounts.active_id, {})
+        pending_ack = site_gate_ack_pending(account)
+        due = self.next_due if (cfg["enabled"] or takeover) and not (self.login_required or pending_ack) else None
         iso = lambda t: datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds") if t else None
         return dict(enabled=cfg["enabled"] or takeover, ai_takeover=takeover, label=self.label(), login_required=self.login_required,
                     session=self.has_session(snapshot), pending=self.pending_count(items),
                     next_sync_at=iso(due), last_sync_at=iso(self.last_sync),
-                    interval_seconds=choice["seconds"], band=choice["band"], reason=choice["reason"], failures=self.failures,
+                    interval_seconds=choice["seconds"], band=choice["band"],
+                    reason="等待在科研通确认应助提示后手动同步" if pending_ack else choice["reason"], failures=self.failures,
                     inflight=self.inflight, settings={k: v for k, v in cfg.items() if k != "enabled"},
                     ranges={k: list(v) for k, v in MONITOR_RANGES.items()},
                     defaults={k: v for k, v in MONITOR_DEFAULTS.items() if k != "enabled"},
@@ -270,13 +273,16 @@ class Monitor:
             deletion.sweep(self.store, self.notifier, datetime.fromtimestamp(now).astimezone())
         except Exception:
             pass
-        self.close_idle_browser()
+        account = self.store.snapshot().get("account_metrics", {}).get(self.accounts.active_id, {})
+        pending_ack = site_gate_ack_pending(account)
+        if not pending_ack:
+            self.close_idle_browser()
         if not self.enabled():
             return None
         self.scan(self.items())
         if self.retry_downloads(now):
             return "download"
-        if self.login_required or self.inflight or self.agent_busy() or now < self.next_due:
+        if pending_ack or self.login_required or self.inflight or self.agent_busy() or now < self.next_due:
             return None
         if not self.has_session():
             return None

@@ -4,9 +4,9 @@ respond itself gets {"ok": true} (see api_routes.dispatch)."""
 import time
 
 from ablesci.server.app_common import now_stamp
-from ablesci.flow.pipeline import stage_of
+from ablesci.flow.pipeline import account_publish_gate, stage_of
 from ablesci.website.rejection_policy import rejection_decision, manual_reason
-from ablesci.flow import intake
+from ablesci.flow import intake, settings as app_settings
 
 
 def route_mcp(c, h, body, path, origin):
@@ -47,8 +47,12 @@ def route_browser(c, h, body, path, origin):
         raise ValueError("科研通文件已删除，无法下载")
     if action == "adopt" and (body.get("confirmed") is not True or stage_of(store.get(body["id"])) != "awaiting_decision"):
         raise ValueError("仅支持已下载核对、待处理的本人应助，请确认后采纳")
-    if action == "publish" and (body.get("confirmed") is not True or stage_of(store.get(body["id"])) != "queued"):
-        raise ValueError("仅支持尚未发布的本地求助。发布将扣除积分，请确认后再发布")
+    if action == "publish":
+        if body.get("confirmed") is not True or stage_of(store.get(body["id"])) != "queued":
+            raise ValueError("仅支持尚未发布的本地求助。发布将扣除积分，请确认后再发布")
+        blocked = account_publish_gate(store.snapshot(), accounts.active_id)
+        if blocked["blocked"]:
+            raise ValueError(blocked["reason"])
     if action == "reject":
         item = store.get(body.get("id"))
         decision = rejection_decision(item, store.snapshot().get("preferences", {}))
@@ -116,24 +120,32 @@ def route_item_requeue(c, h, body, path, origin):
 
 def route_item_reset_publish(c, h, body, path, origin):
     store = c.store
-    accounts = c.accounts
+    account_id = c.accounts.active_id
     agent = c.agent
-    pipeline = c.pipeline
-    monitor = c.monitor
     item = store.get(body.get("id"))
     if not item or (item.get("publish_action") or {}).get("status") not in ("attempted", "uncertain"):
         raise ValueError("该条目没有“结果不确定”的发布记录")
-    if item.get("source") != "demo" and item.get("account_id", "default") != accounts.active_id:
+    if item.get("source") != "demo" and item.get("account_id", "default") != account_id:
         raise ValueError("该条目属于另一个账户")
     if body.get("confirmed") is not True:
         raise ValueError("请先在科研通“我的求助”核实，再确认")
     title = (item.get("title") or "")[:40]
-    if path == "/api/item/reset-publish":
-        store.update(item["id"], publish_action=None, publish_blocked=False, status="ready", note="已核实科研通上无此求助，已重置，可重新发布")
+    reset = path == "/api/item/reset-publish"
+
+    def verified(data, current):
+        action = current.get("publish_action") or {}
+        if action.get("status") not in ("attempted", "uncertain") or current.get("assist_url"):
+            raise ValueError("该条目没有“结果不确定”的发布记录")
+        if reset:
+            app_settings.resolve_spend(data, account_id, app_settings.publish_spend_key(current["id"]), charged=False)
+            return dict(publish_action=None, publish_blocked=False, status="ready", note="已核实科研通上无此求助，已重置，可重新发布")
+        return dict(publish_action=dict(action, status="uncertain", user_verified=now_stamp()),
+                    note="已核实科研通上已发出，将在下次同步时按标题对应")
+
+    store.mutate_item(item["id"], verified)
+    if reset:
         store.event("已重置发布记录（核实科研通上无此求助）：" + title, item_id=item["id"], kind="publish")
     else:
-        store.update(item["id"], publish_action=dict(item["publish_action"], status="uncertain", user_verified=now_stamp()),
-                     note="已核实科研通上已发出，将在下次同步时按标题对应")
         store.event("已记录：《%s》经核实已在科研通发出，将在下次同步时自动对应。" % title, item_id=item["id"], kind="publish")
         try:
             agent.enqueue("sync")

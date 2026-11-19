@@ -24,7 +24,7 @@ from ablesci.system.instance_lock import InstanceLock, AlreadyRunning
 from ablesci.server.mcp_api import McpApi, PermissionDenied
 from ablesci.flow.monitor import Monitor
 from ablesci.flow.notifications import Notifier
-from ablesci.flow.pipeline import PIPELINE_RULES_VERSION, Pipeline, stage_of, tier, gate, next_step, rules_ok, has_session, acquisition_state
+from ablesci.flow.pipeline import PIPELINE_RULES_VERSION, Pipeline, stage_of, gate, next_step, rules_ok, has_session, acquisition_state
 from ablesci.flow.ratelimit import LIMIT_DEFAULTS, LIMIT_RANGES, limit_settings
 from ablesci.website.rejection_policy import rejection_decision, reject_rules
 from ablesci.flow.task_states import workflow_state
@@ -151,8 +151,9 @@ def make_server(port=8769, data_root=None, startup_dir=None, start_monitor=True,
                 snapshot = store.snapshot()
                 snapshot["account"] = snapshot.get("account_metrics", {}).get(accounts.active_id, {})
                 active_items = [i for i in snapshot["items"] if i.get("source") == "demo" or i.get("account_id", "default") == accounts.active_id]
+                publish_gate = gate(active_items, snapshot["account"])
                 snapshot["items"] = [dict(i, workflow=workflow_state(i), stage=stage_of(i), deletion=deletion.view(i),
-                                          acquisition=acquisition_state(i, gate(active_items, snapshot["account"].get("points"), i.get("request_reward")))) for i in active_items]
+                                          acquisition=acquisition_state(i, publish_gate)) for i in active_items]
                 snapshot.pop("account_metrics", None)
                 for internal in ("monitor", "notifications", "publish_times"):
                     snapshot.pop(internal, None)
@@ -177,18 +178,18 @@ def make_server(port=8769, data_root=None, startup_dir=None, start_monitor=True,
                 snapshot["pipeline"] = dict(
                     enabled=bool(prefs_now.get("pipeline_enabled")), auto_publish=rules_ok(prefs_now, "pipeline_auto_publish"),
                     auto_adopt=rules_ok(prefs_now, "pipeline_auto_adopt"), sync_minutes=prefs_now.get("pipeline_sync_minutes", 10),
-                    rules_version=PIPELINE_RULES_VERSION, points=points, tier=tier(points),
-                    gate=gate(snapshot["items"], points),
+                    rules_version=PIPELINE_RULES_VERSION, points=points, tier="blocked" if publish_gate["blocked"] else "batch",
+                    gate=publish_gate,
                     next_step=next_step(snapshot["items"], snapshot["account"], prefs_now, datetime.now().astimezone(), session=has_session(snapshot["account"], snapshot["items"], accounts.has_cookie_file())),
                     session=has_session(snapshot["account"], snapshot["items"], accounts.has_cookie_file()),
                     last_tick=pipeline.last_tick, oa_first=prefs_now.get("oa_first", True) is not False,
                     oa_challenge_mode=prefs_now.get("oa_challenge_mode", "prompt"), oa_running=pipeline.oa_running,
-                    core_key_configured=core_configured, batch_pending=tier(points) == "batch",
+                    core_key_configured=core_configured, batch_pending=not publish_gate["blocked"],
                     restart_notice=bool(prefs_now.get("pipeline_restart_notice")) and not prefs_now.get("pipeline_enabled"))
                 snapshot["publish"] = dict(raise_settings=pp.raise_settings(prefs_now), raise_steps=list(pp.RAISE_STEPS),
                                            raise_range=list(pp.RAISE_MAX_RANGE), reserve_range=list(pp.RESERVE_RANGE),
                                            defaults=dict(raise_max=pp.RAISE_MAX_DEFAULT, reserve_points=pp.RESERVE_DEFAULT),
-                                           batch_pending=tier(points) == "batch")
+                                           batch_pending=not publish_gate["blocked"])
                 snapshot["reject_rules"] = reject_rules()
                 return self.respond(200, dict(snapshot, app_id="ablesci-local-demo", app_root=str(ROOT), busy=agent.busy, download_worker=agent.worker_status(),
                     waiting=agent.commands.qsize(), accounts=accounts.public(), active_account_id=accounts.active_id,

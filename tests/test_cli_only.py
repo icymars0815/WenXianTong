@@ -74,7 +74,8 @@ class CommandTests(unittest.TestCase):
         return code, json.loads(out.getvalue())
 
     def test_doctor_reports_each_check(self):
-        code, data = self.run_cli(["doctor"], client=object())
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(kytdl, "ROOT", Path(tmp)):
+            code, data = self.run_cli(["doctor"], client=object())
         self.assertEqual({"python", "packages", "browser", "data_folder"}, {r["check"] for r in data["checks"]})
         self.assertEqual(0 if data["ok"] else 1, code)
 

@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import threading
+import time
 import unicodedata
 import uuid
 from datetime import datetime
@@ -21,6 +22,15 @@ DOI_RE = re.compile(r"10\.\d{4,9}/[^\s<>\"\u201c\u201d]+", re.I)
 
 def now():
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def update_account_fields(data, account_id, **fields):
+    account = data.setdefault("account_metrics", {}).setdefault(account_id, {})
+    if "points" in fields:
+        fields["points_revision"] = account.get("points_revision", 0) + 1
+        fields.setdefault("points_source", None)
+    account.update(fields)
+    data.setdefault("account", {}).update(fields)
 
 
 def normalize(text):
@@ -421,7 +431,16 @@ def write_json_durable(path, data):
             shutil.copyfile(path, path.with_suffix(path.suffix + ".bak"))
         except (OSError, ValueError):
             pass   # current file is damaged: keep the older .bak instead of overwriting it with garbage
-    temp.replace(path)
+    # A short-lived Windows reader can deny replacement even after the new file has been flushed.
+    deadline = time.monotonic() + 0.5
+    while True:
+        try:
+            temp.replace(path)
+            break
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32, 33) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
 
 
 def read_json_with_backup(path):
@@ -439,9 +458,12 @@ def read_json_with_backup(path):
 
 class Store:
     def __init__(self, root):
+        from ablesci.flow.settings import restore_publish_spend
+
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self._site_spending_locks = {}
         self.log = AppLog(self.root / "logs")
         self.file = self.root / "queue.json"
         recovered = False
@@ -467,6 +489,8 @@ class Store:
             elif status is None:
                 item["status"] = "ready"
                 dirty = True
+            if restore_publish_spend(self.data, item):
+                dirty = True
         if dirty:
             self.save()
         if recovered:
@@ -481,8 +505,16 @@ class Store:
     def mutate(self, change):
         """Run change(data) under the store lock and save: the only way for other modules to edit store.data directly."""
         with self.lock:
-            change(self.data)
+            result = change(self.data)
             self.save()
+            return result
+
+    def site_spending_lock(self, account_id):
+        """Coordinate charge decisions for one account without blocking unrelated Store access."""
+        with self.lock:
+            if account_id not in self._site_spending_locks:
+                self._site_spending_locks[account_id] = threading.Lock()
+            return self._site_spending_locks[account_id]
 
     def snapshot(self):
         with self.lock:
@@ -500,9 +532,13 @@ class Store:
                 continue
             if source != "demo" and fields.get("account_id", "default") != item.get("account_id", "default"):
                 continue
-            if fields.get("assist_url") and fields["assist_url"] == item.get("assist_url"):
-                yield item
-            elif doi and doi == item["doi"]:
+            if fields.get("assist_url") and item.get("assist_url"):
+                if fields["assist_url"] == item["assist_url"]:
+                    yield item
+                    continue
+                if source == "website":
+                    continue   # Distinct site requests can carry the same title or DOI.
+            if doi and doi == item["doi"]:
                 yield item
             elif title and normalize(title) == normalize(item["title"]) and not (doi and item["doi"] and doi != item["doi"]):
                 yield item
@@ -525,10 +561,17 @@ class Store:
             return item["id"]
 
     def update(self, item_id, **fields):
+        self.mutate_item(item_id, lambda _data, _item: fields)
+
+    def mutate_item(self, item_id, change):
+        """Save an item's new fields and related queue data together. Return false when change declines the update."""
         from ablesci.papers import local_library
         with self.lock:
             for item in self.data["items"]:
                 if item["id"] == item_id:
+                    fields = change(self.data, item)
+                    if fields is None:
+                        return False
                     track = not local_library.TRACKED_FIELDS.isdisjoint(fields)
                     previous = local_library.tracking_key(item) if track else None
                     item.update(fields, updated=now())
@@ -539,7 +582,7 @@ class Store:
                         elif current is None:
                             item.pop("library_archive_pending", None)
                     self.save()
-                    return
+                    return True
             raise ValueError("未找到任务")
 
     def event(self, message, **meta):
@@ -553,8 +596,7 @@ class Store:
 
     def update_account(self, account_id="default", **fields):
         with self.lock:
-            self.data.setdefault("account", {}).update(fields)
-            self.data.setdefault("account_metrics", {}).setdefault(account_id, {}).update(fields)
+            update_account_fields(self.data, account_id, **fields)
             self.save()
 
     def update_preferences(self, **fields):

@@ -335,7 +335,7 @@ def plan(items, prefs=None, points=None):
 
 class PlannerTests(unittest.TestCase):
     def test_oa_runs_even_when_points_gate_would_block_publishing(self):
-        # points < 500 means single tier; the OA step is local and is chosen before any publish/prepare/gate step
+        # The OA step is local and is chosen before any publish/prepare/gate step
         self.assertEqual("oa_fetch", plan([imp()], points=10)["action"])
         self.assertEqual("oa_fetch", plan([imp()], points=None)["action"])
         self.assertFalse(plan([imp()], points=10)["requires_user"])

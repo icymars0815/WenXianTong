@@ -1,5 +1,5 @@
 """Hand-over scenarios: a received 应助 PDF is unusable or does not match -> the flow goes to a human, nothing is adopted or
-rejected by itself (except the one documented auto-reject), the <500 gate stays closed, the local file survives, and the
+rejected by itself (except the one documented auto-reject), the answer gate stays closed, the local file survives, and the
 pipeline continues once the person acts. Synthetic files only; fake Playwright objects; nothing contacts ablesci.com."""
 import json
 import tempfile
@@ -105,7 +105,7 @@ class Base(unittest.TestCase):
         prefs["pipeline_enabled"] = True
         self.store.update_preferences(**prefs)
         self.store.update_account("default", points=312, last_sync_time=datetime.now().astimezone().isoformat())
-        # the next confirmed request, waiting behind the <500 gate
+        # the next confirmed request, waiting behind the answer gate
         self.next_id = self.store.add("A different paper to request next", "10.1234/next", source="import", account_id="default",
                                       request_confirmed=True, oa_check=dict(status="not_oa"))
         self.agent.stop.clear()
@@ -164,7 +164,7 @@ class Base(unittest.TestCase):
         self.assertIsNone(self.pipeline.tick())
         self.assertEqual([], self.fake.enqueued)   # not even with auto-publish / auto-adopt on
         if gate_blocked:
-            self.assertTrue(gate(self.items(), 312)["blocked"])
+            self.assertTrue(gate(self.items())["blocked"])
         after = self.item(item_id)
         self.assertFalse(after.get("adopt_action") or after.get("reject_action") or after.get("rejected_files"))
         self.controls.click.assert_not_called()
@@ -191,7 +191,7 @@ class Base(unittest.TestCase):
         self.assertTrue(archived_path.is_file())
         self.assertEqual(data, archived_path.read_bytes())
         self.assertEqual(str(archived_path.relative_to(self.store.root)).replace("\\", "/"), after["rejected_files"][0]["pdf"].replace("\\", "/"))
-        self.assertFalse(gate(self.items(), 312)["blocked"])
+        self.assertFalse(gate(self.items())["blocked"])
         step = self.plan()
         self.assertEqual(("publish", self.next_id), (step["action"], step["item_id"]))
         self.assertEqual(("publish", self.next_id), (self.pipeline.tick()["action"], self.fake.enqueued[-1][1]))
@@ -252,7 +252,7 @@ class AttentionBase(Base):
     def test_gate_flag_stays_blocked(self):
         # Fixed 2026-10-20: an unusable saved answer (stage 'attention') still locks the gate in the UI.
         self.receive(self.make())
-        self.assertTrue(gate(self.items(), 312)["blocked"])
+        self.assertTrue(gate(self.items())["blocked"])
 
 
 class S1CorruptedPdf(AttentionBase):
@@ -288,7 +288,7 @@ class NonPdfBase(Base):
         self.assertEqual([], list((self.store.root / "downloads" / item_id).glob("*")))
         self.assertTrue(any(e.get("kind") == "error" and e.get("action") == "focus" for e in self.events_for(item_id)))
         self.assertEqual("attention", stage_of(item))
-        self.assertTrue(gate(self.items(), 312)["blocked"])      # the unusable answer still locks publishing
+        self.assertTrue(gate(self.items())["blocked"])      # the unusable answer still locks publishing
         self.assertEqual([], self.fake.enqueued)
         self.assertIsNone(self.pipeline.tick())                  # nothing is planned for it, and nothing was adopted or rejected
         self.assert_no_auto_reject(item_id)
@@ -353,7 +353,7 @@ class DecisionBase(Base):
         after = self.item(item_id)
         self.assertEqual(("adopted", "done"), (after["status"], stage_of(after)))
         self.assertTrue(self.path_of(item_id).is_file())
-        self.assertFalse(gate(self.items(), 312)["blocked"])
+        self.assertFalse(gate(self.items())["blocked"])
         step = self.plan()
         self.assertEqual(("publish", self.next_id), (step["action"], step["item_id"]))
         self.assertEqual(("publish", self.next_id), (self.pipeline.tick()["action"], self.fake.enqueued[-1][1]))
@@ -412,7 +412,7 @@ class S5DifferentPaper(DecisionBase):
             archived = self.store.root / after["rejected_files"][0]["pdf"]
             self.assertEqual(self.data, archived.read_bytes())                      # kept on disk, byte for byte
             self.assertEqual("submitted", stage_of(after))
-            self.assertFalse(gate(self.items(), 312)["blocked"])
+            self.assertFalse(gate(self.items())["blocked"])
             self.assertEqual("publish", self.plan()["action"])
             self.assertEqual("publish", self.pipeline.tick()["action"])
             self.assertEqual([("publish", self.next_id)], self.fake.enqueued)
@@ -513,7 +513,7 @@ class S8CorrectPaperControl(DecisionBase):
         item_id = self.receive(correct_pdf())
         step = self.plan()
         self.assertEqual(("wait_user", item_id), (step["action"], step["item_id"]))
-        self.assertTrue(gate(self.items(), 312)["blocked"])
+        self.assertTrue(gate(self.items())["blocked"])
 
 
 class S8CorrectPaperControlAuto(S8CorrectPaperControl):
@@ -626,4 +626,4 @@ class GateIgnoresFinishedRequests(unittest.TestCase):
         from ablesci.flow.pipeline import DONE
         item = dict(id="x", source="website", status="attention", website_status=DONE[0],
                     assist_url="https://www.ablesci.com/assist/detail?id=X", download_attempts=[{"line": 1}])
-        self.assertFalse(gate([item], 312)["blocked"])
+        self.assertFalse(gate([item])["blocked"])

@@ -4,8 +4,8 @@ import time
 from urllib.parse import urljoin
 from datetime import datetime, timedelta
 from urllib.parse import parse_qs, urlparse
-from ablesci.website.download_policy import (make_watch, read_progress, highspeed_allowed, download_settings, resolve_highspeed,
-                             takeover_reason, backoff_minutes, dynamic_cap_for, longer_minutes)
+from ablesci.website.download_policy import (FORCE_DEFAULT_POINTS, RULES_VERSION, make_watch, read_progress, highspeed_allowed,
+                             download_settings, resolve_highspeed, takeover_reason, backoff_minutes, dynamic_cap_for, longer_minutes)
 from ablesci.flow import deletion
 from ablesci.website.download_lines import (LINES, SpeedHistory, SwitchWatch, select_line, order_after, eta_seconds, plan_text, fmt_size,
                             fmt_duration, explain_failure, safe_filename, HIGHSPEED)
@@ -16,21 +16,151 @@ from ablesci.website.rejection_policy import rejection_decision
 from ablesci.website.agent_common import BASE, _count, SessionExpired, PreconditionError, RetryScheduled, is_transient
 
 
-class DownloadMixin:
-    BALANCE_FRESH_SECONDS = 15 * 60
+class HighspeedCancelled(PreconditionError):
+    """The fee dialog was cancelled before confirming a potential charge."""
 
-    def recent_balance_at_least(self, minimum):
-        """The stored balance (from a sync) is at least `minimum` and that sync is under 15 minutes old.
-        Used only for the daily-spend bookkeeping of a high-speed click when the live balance could not be read."""
-        account = self.store.snapshot().get("account_metrics", {}).get(self.accounts.active_id, {})
-        points, synced = account.get("points"), account.get("last_sync_time")
-        if not isinstance(points, int) or isinstance(points, bool) or points < minimum or not synced:
-            return False
+
+class DownloadMixin:
+    HIGHSPEED_BALANCE_MAX_AGE = 60
+    HIGHSPEED_FEE = 2
+
+    @staticmethod
+    def highspeed_spend_key(item_id, file_id):
+        return f"highspeed:{item_id}:{file_id}"
+
+    def highspeed_balance(self, initial, read_at):
+        """Refresh the settings page after a long wait without interrupting the active download page."""
+        if time.monotonic() - read_at < self.HIGHSPEED_BALANCE_MAX_AGE:
+            try:
+                on_page = self.read_points()
+            except Exception:
+                on_page = None
+            return on_page if type(on_page) is int else initial
+
+        balance_page = None
+        account_id = self.accounts.active_id
+        revision = app_settings.points_revision(self.store, account_id)
         try:
-            age = (datetime.now().astimezone() - datetime.fromisoformat(synced)).total_seconds()
-        except (TypeError, ValueError):
-            return False
-        return 0 <= age < self.BALANCE_FRESH_SECONDS
+            balance_page = self.context.new_page()
+            self.goto_page(balance_page, "/my/assist-my-set")
+            address = urlparse(balance_page.url)._replace(query="", fragment="").geturl()
+            live = None
+            if address == BASE + "/my/assist-my-set" and self.accounts.active_id == account_id:
+                live = self.read_points(page=balance_page)
+        except (SessionExpired, PreconditionError):
+            raise
+        except Exception:
+            live = None
+        finally:
+            if balance_page is not None:
+                try:
+                    balance_page.close()
+                except Exception:
+                    pass
+        if type(live) is int:
+            app_settings.refresh_points(self.store, account_id, live, revision)
+            return live
+        return None
+
+    def start_highspeed_attempt(self, item_id, file_id, clicks, balance):
+        account_id = self.accounts.active_id
+        key = self.highspeed_spend_key(item_id, file_id)
+        fee = self.HIGHSPEED_FEE
+        when = datetime.now().astimezone()
+        attempt = dict(account_id=account_id, key=key, file_id=file_id, error="")
+
+        def start(data, item):
+            if item.get("account_id", "default") != account_id:
+                attempt["error"] = "当前账户与下载任务已不一致。"
+                return None
+            history = [p for p in item.get("highspeed_paid") or [] if isinstance(p, dict) and p.get("file_id") == file_id]
+            paid = bool(file_id) and any(p.get("charged") is True and p.get("status") == "confirmed" for p in history)
+            free = type(balance) is int and not app_settings.balance_reserve_block(
+                data, account_id, None, 0, balance=balance, reserve=FORCE_DEFAULT_POINTS)
+            may_charge = not (paid or free)
+            attempt.update(paid=paid, may_charge=may_charge,
+                           legacy=any(p.get("charged") is True for p in history))
+            if not may_charge:
+                return dict(highspeed_clicks=clicks + 1, spending_wait=None)
+            prefs = data.get("preferences", {})
+            if not file_id or type(balance) is not int:
+                attempt["error"] = "无法核实当前积分余额或文件编号。请在科研通核实后重试。"
+                return None
+            if prefs.get("rules_version") != RULES_VERSION:
+                attempt["error"] = "当前积分低于免费门槛，请先确认高速下载费用规则。"
+                return None
+            account = data.get("account_metrics", {}).get(account_id, {})
+            pending_entries = account.get("spend_pending")
+            pending = pending_entries.get(key, {}) if isinstance(pending_entries, dict) else {}
+            pending = pending if isinstance(pending, dict) else {}
+            same_day = pending.get("point") == fee and pending.get("day") == when.date().isoformat()
+            cfg = app_settings.smart(prefs)
+            reserve = cfg["reserve"] if cfg["enabled"] else 0
+            blocked = app_settings.balance_reserve_block(data, account_id, key, fee, balance=balance, reserve=reserve)
+            if blocked:
+                attempt["error"] = blocked
+                return None
+            over = app_settings.cap_block(prefs, account, 0 if same_day else fee, when)
+            if over:
+                attempt["error"] = over
+                wait = dict(kind="daily_cap", operation="download", points=fee)
+                if same_day:
+                    wait["pending_key"] = key
+                return dict(spending_wait=wait)
+            if pending and not same_day:
+                # One file can be charged at most once. Re-evaluate the full exposure against the new day.
+                app_settings.resolve_spend(data, account_id, key, charged=False)
+            attempt["carried"] = bool(pending)
+            previous = item.get("highspeed_payment") or {}
+            attempt["crossed_date"] = bool(pending and (not same_day or previous.get("file_id") != file_id
+                                                     or previous.get("prior_day_uncertain")))
+            attempt["error"] = app_settings.reserve_spend(data, account_id, key, fee, when, reuse=same_day)
+            if attempt["error"]:
+                return None
+            return dict(highspeed_clicks=clicks + 1, spending_wait=None,
+                        highspeed_payment=dict(file_id=file_id, status="uncertain", points=fee, time=now(),
+                                               prior_day_uncertain=attempt["crossed_date"]))
+
+        self.store.mutate_item(item_id, start)
+        if attempt["error"]:
+            raise ValueError("未使用付费高速通道：" + attempt["error"])
+        return attempt
+
+    def finish_highspeed_attempt(self, item_id, attempt, mode, confirmation):
+        file_id = attempt["file_id"]
+        if attempt["may_charge"]:
+            if confirmation == "cancelled" and not attempt["carried"]:
+                state = "cancelled"
+            elif confirmation == "confirmed" and not attempt["legacy"] and not attempt["crossed_date"]:
+                state = "confirmed"
+            else:
+                self.store.event("该文件高速扣费结果待核实，已保留 2 积分额度。", item_id=item_id, kind="download")
+                return
+        else:
+            if confirmation == "cancelled":
+                return
+            state = "free"
+
+        def finish(data, item):
+            fields = {}
+            if state != "free":
+                charged = state == "confirmed"
+                if not app_settings.resolve_spend(data, attempt["account_id"], attempt["key"], charged=charged,
+                                                  deduct_balance=charged):
+                    return None
+                fields["highspeed_payment"] = dict(file_id=file_id, status=state, points=self.HIGHSPEED_FEE, time=now())
+            if state != "cancelled":
+                fields["highspeed_paid"] = list(item.get("highspeed_paid") or []) + [
+                    dict(file_id=file_id, time=now(), charged=state == "confirmed", mode=mode, status=state)
+                ]
+            return fields
+
+        if self.store.mutate_item(item_id, finish):
+            if state == "confirmed":
+                self.store.event("高速通道：已确认使用并计入 2 积分。", item_id=item_id, kind="download")
+            elif state == "free":
+                reason = "该文件的高速费用已有确认记录" if attempt["paid"] else "当前积分达到免费门槛"
+                self.store.event("高速通道：本次免额外积分（%s）。" % reason, item_id=item_id, kind="download")
 
     def hand_over_download(self, item_id):
         """O1: the download runs on the dedicated worker so this agent stays free for sync/publish/adopt/reject.
@@ -76,6 +206,7 @@ class DownloadMixin:
         if not site_url(url, "/assist/download"):
             raise ValueError("下载入口格式变化，已停止")
         # The download page starts automatically. Check paid auto-routing BEFORE opening it.
+        points_revision = app_settings.points_revision(self.store, self.accounts.active_id)
         self.goto("/my/assist-my-set")
         selected = self.page.locator('input[name="file_highspeed"]:checked')
         if selected.count() != 1 or selected.get_attribute("value") != "0":
@@ -86,8 +217,11 @@ class DownloadMixin:
             fresh = self.read_points()
         except Exception:
             fresh = None
-        if fresh is not None:
-            self.store.update_account(account_id=self.accounts.active_id, points=fresh)
+        balance_read_at = time.monotonic()
+        if type(fresh) is int:
+            app_settings.refresh_points(self.store, self.accounts.active_id, fresh, points_revision)
+        else:
+            fresh = None
         points = fresh if fresh is not None else self.store.snapshot().get("account_metrics", {}).get(self.accounts.active_id, {}).get("points")
         mode, _source, changes, message = resolve_highspeed(preferences, points)
         if changes:
@@ -153,7 +287,6 @@ class DownloadMixin:
             # The ">= 500 points, no click-through" waiver may only rely on points read live for THIS
             # download; a stored balance can be stale and the user may now be charged.
             live_points = fresh
-            paid_before = file_id and any(p.get("file_id") == file_id for p in (self.store.get(item_id).get("highspeed_paid") or []))
             history = SpeedHistory(self.store)
             hist_now = history.all() if settings["probe_enabled"] else {}
             self.report_plan(item_id, hist_now, settings, active_line)
@@ -241,8 +374,6 @@ class DownloadMixin:
                 clicks = int((self.store.get(item_id) or {}).get("highspeed_clicks") or 0)
                 if clicks >= settings["highspeed_max_tries"]:
                     raise ValueError("该文件的高速通道已尝试 %d 次（上限 %d 次），不再尝试。请在科研通查看；已扣分但未下载成功的，可提交工单" % (clicks, settings["highspeed_max_tries"]))
-                if paid_before:
-                    self.store.event("该文件此前已支付过高速费用。按科研通规则，同一文件只扣一次，本次再次使用高速不会重复扣分。", item_id=item_id, kind="download")
                 if self.stop.is_set():
                     raise ValueError("下载已停止，未启用高速通道")
                 tries = "本次点击高速通道一次（该文件最多 %d 次，当前为第 %d 次）。" % (settings["highspeed_max_tries"], clicks + 1)
@@ -250,25 +381,25 @@ class DownloadMixin:
                 speed_button = self.page.locator("#download-highspeed-direct")
                 if speed_button.count() != 1:
                     raise ValueError("高速通道入口已变化，未点击，请手动检查")
-                # Recorded BEFORE the click: whatever happens next, this file is never paid for a second time.
-                charged = not paid_before and not (isinstance(live_points, int) and not isinstance(live_points, bool) and live_points >= 500)
-                if charged and not paid_before and live_points is None and self.recent_balance_at_least(510):
-                    charged = False   # bookkeeping only: a fresh synced balance well above 500 means this click is free
-                over = app_settings.cap_block(preferences, self.store.snapshot().get("account_metrics", {}).get(self.accounts.active_id, {}), 2) if charged else ""
-                if over:
-                    self.store.update(item_id, spending_wait=dict(kind="daily_cap", operation="download", points=2), note=over)
-                    raise ValueError("未使用付费高速通道：" + over)
-                self.store.update(item_id, highspeed_paid=list(self.store.get(item_id).get("highspeed_paid") or [])
-                                  + [dict(file_id=file_id, time=now(), charged=charged, mode=mode)], highspeed_clicks=clicks + 1)
-                self._record_ctx = dict(line=HIGHSPEED, history=history)   # speed history only; the switch rule never applies
-                self._line_ctx = None                # the free-line switch rule never applies to high speed
-                speed_button.click()
-                if charged:
-                    app_settings.record_spend(self.store, self.accounts.active_id, 2)
-                # say plainly whether this click cost points (report 2026-11-10: "费用规则核对通过" alone was unclear)
-                self.store.event("高速通道：%s" % ("本次按规则扣 2 积分" if charged else "本次未扣分（积分 ≥500 时高速下载免费，或该文件已付过）"),
-                                 item_id=item_id, kind="download")
-                self.confirm_highspeed(item_id)
+                balance = self.highspeed_balance(live_points, balance_read_at)
+                with self.store.site_spending_lock(item.get("account_id", "default")):
+                    self.assert_mcp_authority()
+                    if self.stop.is_set():
+                        raise ValueError("下载已停止，未启用高速通道")
+                    attempt = self.start_highspeed_attempt(item_id, file_id, clicks, balance)
+                    self._record_ctx = dict(line=HIGHSPEED, history=history)   # speed history only; the switch rule never applies
+                    self._line_ctx = None                # the free-line switch rule never applies to high speed
+                    try:
+                        speed_button.click()
+                        confirmation = self.confirm_highspeed(item_id)
+                    except HighspeedCancelled:
+                        self.finish_highspeed_attempt(item_id, attempt, mode, "cancelled")
+                        raise
+                    except Exception:
+                        if attempt["may_charge"]:
+                            self.finish_highspeed_attempt(item_id, attempt, mode, "uncertain")
+                        raise
+                    self.finish_highspeed_attempt(item_id, attempt, mode, confirmation)
                 # Paid attempt: don't cut it off with the free-line cap (real 2026-10-20: high speed ran ~20 KB/s and restarted once).
                 hs_settings = dict(settings, line_max_minutes=longer_minutes(settings))
                 outcome = self.wait_transfer(item_id, "高速通道", pending, hs_settings)
@@ -288,7 +419,13 @@ class DownloadMixin:
                     ctx["transient"] = True
                     raise ValueError("高速通道未完成，请检查页面（同一文件只扣一次分，后续重试不会重复扣分）")
             self.save_download(item_id, pending[0], actual_title, actual_doi)
-            self.store.update(item_id, download_retry=None)
+
+            def finish_download(data, item):
+                key = self.highspeed_spend_key(item_id, file_id)
+                app_settings.finish_pending_balance(data, item.get("account_id", "default"), key)
+                return dict(download_retry=None)
+
+            self.store.mutate_item(item_id, finish_download)
         except Exception as exc:
             screenshot_folder = self.store.root / "screenshots"
             screenshot_folder.mkdir(exist_ok=True)
@@ -569,8 +706,9 @@ class DownloadMixin:
                     cancel = layer.locator(".layui-layer-btn a").filter(has_text="取消")
                     if _count(cancel) == 1:
                         cancel.first.click()
-                    self.store.update(item_id, highspeed_confirm=dict(status="fee_mismatch", time=now()))
-                    raise PreconditionError("科研通高速通道提示中的费用规则与已确认的规则不一致，已取消，未使用高速通道")
+                        self.store.update(item_id, highspeed_confirm=dict(status="fee_mismatch", time=now()))
+                        raise HighspeedCancelled("科研通高速通道提示中的费用规则与已确认的规则不一致，已取消")
+                    raise PreconditionError("科研通高速通道费用规则变化，无法确认已取消，请在科研通核实扣费情况")
                 ok = layer.locator(".layui-layer-btn a").filter(has_text="确认使用高速通道")
                 if _count(ok) != 1 or self.stop.is_set():
                     raise ValueError("未能唯一确认高速通道提示的确认按钮，或已停止")

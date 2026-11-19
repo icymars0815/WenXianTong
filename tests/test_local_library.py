@@ -143,6 +143,42 @@ class LocalLibraryTests(unittest.TestCase):
         self.assertEqual(original.read_bytes(), library.resolve_pdf(self.root, row).read_bytes())
         self.assertEqual([row], library.rows(self.root))
 
+    def test_pipeline_retries_missing_and_changed_source_after_backoff(self):
+        for source, issue in (("oa", "missing"), ("website", "changed")):
+            with self.subTest(source=source, issue=issue):
+                store = Store(self.root)
+                original, fields = self.item(source, doi=f"10.1234/retry-{source}", source=source)
+                document = original.read_bytes()
+                iid = store.add(TITLE, fields["doi"], fields["source"])
+                store.update(iid, **{key: value for key, value in fields.items() if key != "id"})
+                self.assertTrue(store.get(iid)["library_archive_pending"])
+                if issue == "missing":
+                    original.unlink()
+                else:
+                    with pymupdf.open() as other:
+                        other.new_page().insert_text((40, 40), "Different fictional paper")
+                        original.write_bytes(other.tobytes())
+                clock = SimpleNamespace(monotonic=lambda: 100)
+                with patch("ablesci.flow.pipeline.time", clock):
+                    pipeline = Pipeline(store, SimpleNamespace(active_id="default"), None, start=False)
+                    self.assertEqual([iid], pipeline.library_step())
+                    pipeline.library_thread.join(timeout=10)
+                    self.assertFalse(pipeline.library_thread.is_alive())
+                    self.assertTrue(Store(self.root).get(iid)["library_archive_pending"])
+                    self.assertIsNone(library.lookup(self.root, fields["doi"]))
+                    self.assertEqual([], pipeline.library_step())
+                    original.write_bytes(document)
+                    self.assertTrue(library.eligible(self.root, store.get(iid)))
+                    self.assertEqual([], pipeline.library_step())
+                    clock.monotonic = lambda: 100 + pipeline.LIBRARY_RETRY_SECONDS
+                    self.assertEqual([iid], pipeline.library_step())
+                    pipeline.library_thread.join(timeout=10)
+                    self.assertFalse(pipeline.library_thread.is_alive())
+                    self.assertFalse(Store(self.root).get(iid)["library_archive_pending"])
+                    row = library.lookup(self.root, fields["doi"])
+                    self.assertEqual(document, library.resolve_pdf(self.root, row).read_bytes())
+                    self.assertEqual([], pipeline.library_step())
+
     def test_pipeline_archives_new_verified_oa_and_website_items_after_restart(self):
         store = Store(self.root)
         _, historical = self.item("old", doi="10.1234/old")
