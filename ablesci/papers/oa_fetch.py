@@ -265,7 +265,14 @@ class _LandingParser(HTMLParser):
 def is_supplement_url(url):
     parsed = urlparse(str(url or ""))
     value = unquote(parsed.path + ("?" + parsed.query if parsed.query else "")).lower()
-    return bool(re.search(r"(?:[./_-]s\d{1,4}(?=[./?&#_-]|$)|supplement(?:ary|al)?(?:[./_?=&-]|$)|supporting[-_ /]information)", value))
+    # Exempt the formatted Elsevier article PII from the S1-style suffix check only.
+    return bool(re.search(
+        r"[./_-]s(?![0-9]{4}-[0-9]{3}[0-9x]\([0-9]{2}\)[0-9]{5}-[0-9x](?=[./?&#_-]|$))"
+        r"\d{1,4}(?=[./?&#_-]|$)"
+        r"|supplement(?:ary|al)?(?:[./_?=&-]|$)|supporting[-_ /]information"
+        r"|/suppl(?:/|$)|[./_-]mmc\d+\.pdf(?=[/?&#]|$)",
+        value,
+    ))
 
 
 def sanitize_locations(info):

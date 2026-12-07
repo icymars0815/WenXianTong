@@ -16,6 +16,9 @@ from ablesci.flow.pipeline import Pipeline, next_step, stage_of
 PDF = b"%PDF-1.7\n" + b"x" * 100
 NOW = datetime(2026, 10, 19, 12, 0, tzinfo=timezone.utc)
 DOI = "10.1234/oa.test"
+ELSEVIER_PDF = "https://www.journalofdairyscience.org/article/S0022-0302(26)00093-7/pdf"
+ELSEVIER_UNPAYWALL = {"is_oa": True, "oa_status": "gold", "best_oa_location": {
+    "url_for_pdf": ELSEVIER_PDF, "host_type": "publisher", "version": "publishedVersion"}}
 
 
 def j(data):
@@ -68,6 +71,27 @@ class FindTests(unittest.TestCase):
         result, router = self.find({"api.openalex.org": j(OPENALEX), "api.unpaywall.org": up}, email="me@example.org")
         self.assertTrue(any("unpaywall" in u and "email=me@example.org" in u for u in router.calls))
         self.assertIn("https://up.example/u.pdf", [c["url"] for c in result["candidates"]])
+
+    def test_elsevier_article_pii_is_not_a_supplement(self):
+        for url in (ELSEVIER_PDF, "https://www.cell.com/article/S0092-8674(20)30001-1/pdf",
+                    "https://www.sciencedirect.com/science/article/pii/S0022030226000937",
+                    ELSEVIER_PDF.replace("(26)", "%2826%29")):
+            with self.subTest(url=url):
+                self.assertFalse(oa_fetch.is_supplement_url(url))
+
+    def test_supplement_markers_still_apply_after_an_article_pii(self):
+        article = ELSEVIER_PDF.removesuffix("/pdf")
+        for suffix in ("_S1.pdf", "/suppl/file.pdf", "/supplementary/file.pdf", ".s001", "/mmc1.pdf",
+                       "-mmc2.pdf?download=1"):
+            with self.subTest(suffix=suffix):
+                self.assertTrue(oa_fetch.is_supplement_url(article + suffix))
+
+    def test_unpaywall_elsevier_publisher_pdf_is_retained(self):
+        with patch("ablesci.papers.oa_fetch._request", Router({"api.unpaywall.org": j(ELSEVIER_UNPAYWALL)})):
+            result = oa_fetch.lookup_only(DOI, email="me@example.org")
+        self.assertEqual(("found", True, "gold"), (result["status"], result["is_oa"], result["oa_status"]))
+        self.assertEqual([(ELSEVIER_PDF, "Unpaywall")], [(c["url"], c["source"]) for c in result["links"]])
+        self.assertEqual(ELSEVIER_PDF, result["landing_url"])
 
     def test_europepmc_pmcid_and_semantic_scholar(self):
         epmc = j({"resultList": {"result": [{"doi": DOI, "pmcid": "PMC123456", "isOpenAccess": "Y", "fullTextUrlList": {"fullTextUrl": [
@@ -283,6 +307,15 @@ class FetchTests(unittest.TestCase):
         self.assertEqual("needs_human", result["status"])
         self.assertEqual([], self.browser_calls)
         self.assertTrue(result["manual_url"].startswith("https://"))
+
+    def test_elsevier_pii_challenge_preserves_manual_link(self):
+        routes = {"api.unpaywall.org": j(ELSEVIER_UNPAYWALL), ELSEVIER_PDF: OAError("HTTP 403", 403, True)}
+        with patch("ablesci.papers.oa_fetch._request", Router(routes)):
+            result = oa_fetch.fetch_open_access(DOI, self.dest, email="me@example.org", browser=self.fake_browser())
+        self.assertEqual(("needs_human", True, True), (result["status"], result["is_oa"], result["challenge"]))
+        self.assertEqual(ELSEVIER_PDF, result["manual_url"])
+        self.assertEqual([], self.browser_calls)
+        self.assertFalse(self.dest.exists())
 
     def test_challenge_detected_by_headless_prompt(self):
         result = self.fetch({"pub.example": OAError("HTTP 403", 403)}, browser="challenge")
