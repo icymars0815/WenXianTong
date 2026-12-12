@@ -357,6 +357,9 @@ def _cache_read(root, doi):
     try:
         saved = json.loads(_cache_file(root, doi).read_text("utf-8"))
         result = saved["result"]
+        # Old negative entries could come from an ID converter or an empty response alone.
+        if not result.get("candidates") and not result.get("closed_source"):
+            return None
         # Cached PMC locations from the retired OA API cannot include the
         # current cloud service. Refresh lazily without deleting user data.
         if result.get("pmcid") and not any(a.get("source") == "PMC Cloud" for a in result.get("attempts", [])):
@@ -456,7 +459,7 @@ def find_oa_locations(doi, email="", deadline=None, core_api_key="", cache_root=
 def _find(doi, email, deadline, core_key):
     found = []     # (tier, order, url, source, version)
     attempts = []
-    info = dict(is_oa=False, oa_status=None, license=None, pmcid="", ok=False, manual_url=None, landing=[])
+    info = dict(is_oa=False, oa_status=None, license=None, pmcid="", closed_source=None, manual_url=None, landing=[])
 
     def add(url, source, tier=None, repository=False, version=None):
         if not isinstance(url, str):
@@ -506,9 +509,10 @@ def _find(doi, email, deadline, core_key):
     # 1. OpenAlex
     polite = "&mailto=" + quote(email, safe="@") if email else ""
     work = lookup("OpenAlex", "https://api.openalex.org/works/doi:" + encoded + "?select=doi,open_access,best_oa_location,locations,ids" + polite)
-    if isinstance(work, dict):
-        info["ok"] = True
+    if isinstance(work, dict) and (not work.get("doi") or doi_value(work["doi"]) == doi):
         oa = work.get("open_access") or {}
+        if oa.get("is_oa") is False:
+            info["closed_source"] = "OpenAlex"
         info["is_oa"] = bool(oa.get("is_oa"))
         info["oa_status"] = oa.get("oa_status")
         best = work.get("best_oa_location") or {}
@@ -529,13 +533,14 @@ def _find(doi, email, deadline, core_key):
     # 2. Europe PMC search (also finds a PMCID that OpenAlex lacks)
     epmc = lookup("Europe PMC", 'https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=' + quote('DOI:"' + doi + '"') + '&format=json&resultType=core')
     if isinstance(epmc, dict):
-        info["ok"] = True
         results = ((epmc.get("resultList") or {}).get("result")) or []
         record = next((r for r in results if isinstance(r, dict) and doi_value(r.get("doi", "")) == doi), None)
         if record:
             set_pmcid(record.get("pmcid"))
             if record.get("isOpenAccess") == "Y":
                 info["is_oa"] = True
+            elif record.get("isOpenAccess") == "N":
+                info["closed_source"] = info["closed_source"] or "Europe PMC"
             for entry in ((record.get("fullTextUrlList") or {}).get("fullTextUrl")) or []:
                 if entry.get("documentStyle") == "pdf" and entry.get("availabilityCode") == "OA":
                     add(entry.get("url"), "Europe PMC")
@@ -543,7 +548,6 @@ def _find(doi, email, deadline, core_key):
     if not info["pmcid"]:
         conv = lookup("NCBI idconv", "https://www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0/?ids=" + encoded + "&format=json")
         if isinstance(conv, dict):
-            info["ok"] = True
             for record in conv.get("records") or []:
                 set_pmcid(record.get("pmcid") if isinstance(record, dict) else "")
     if info["pmcid"]:
@@ -582,7 +586,8 @@ def _find(doi, email, deadline, core_key):
     # 5. Semantic Scholar (no key; a 429 is just recorded)
     s2 = lookup("Semantic Scholar", "https://api.semanticscholar.org/graph/v1/paper/DOI:" + encoded + "?fields=openAccessPdf,externalIds")
     if isinstance(s2, dict):
-        info["ok"] = True
+        if (s2.get("openAccessPdf") or {}).get("status") == "CLOSED":
+            info["closed_source"] = info["closed_source"] or "Semantic Scholar"
         pdf = (s2.get("openAccessPdf") or {}).get("url")
         if pdf and add(pdf, "Semantic Scholar"):
             info["is_oa"] = True
@@ -590,8 +595,9 @@ def _find(doi, email, deadline, core_key):
     # 6. Unpaywall only when the user supplied a contact email
     if email:
         up = lookup("Unpaywall", "https://api.unpaywall.org/v2/" + encoded + "?email=" + quote(email, safe="@"))
-        if isinstance(up, dict):
-            info["ok"] = True
+        if isinstance(up, dict) and (not up.get("doi") or doi_value(up["doi"]) == doi):
+            if up.get("is_oa") is False:
+                info["closed_source"] = info["closed_source"] or "Unpaywall"
             info["is_oa"] = info["is_oa"] or bool(up.get("is_oa"))
             info["oa_status"] = info["oa_status"] or up.get("oa_status")
             for loc in [up.get("best_oa_location")] + list(up.get("oa_locations") or []):
@@ -602,7 +608,6 @@ def _find(doi, email, deadline, core_key):
     if core_key:
         core = lookup("CORE", "https://api.core.ac.uk/v3/search/works?q=" + quote('doi:"%s"' % doi) + "&limit=3")
         if isinstance(core, dict):
-            info["ok"] = True
             for record in core.get("results") or []:
                 if isinstance(record, dict) and doi_value(record.get("doi") or "") == doi:
                     version = record.get("version") or record.get("publishedVersion") or record.get("oaiVersion")
@@ -628,7 +633,6 @@ def _find(doi, email, deadline, core_key):
     # 8. Crossref: only pdf links that carry a Creative Commons style license
     cr = lookup("Crossref", "https://api.crossref.org/works/" + encoded + ("?mailto=" + quote(email, safe="@") if email else ""))
     if isinstance(cr, dict):
-        info["ok"] = True
         message = cr.get("message") or {}
         open_license = [l.get("URL") for l in message.get("license") or [] if isinstance(l, dict) and "creativecommons.org" in str(l.get("URL", "")).lower()]
         if open_license:
@@ -653,8 +657,10 @@ def _find(doi, email, deadline, core_key):
     landing = list(dict.fromkeys(info["landing"]))
     if info["is_oa"] and "https://doi.org/" + doi not in landing:
         landing.append("https://doi.org/" + doi)
+    # Only a source reporting availability can establish a miss. A metadata-only HTTP 200 cannot.
     return sanitize_locations(dict(candidates=candidates, is_oa=info["is_oa"], oa_status=info["oa_status"], license=info["license"],
-                pmcid=info["pmcid"], attempts=attempts, lookup_ok=info["ok"], landing_urls=landing[:2],
+                pmcid=info["pmcid"], attempts=attempts, closed_source=info["closed_source"], landing_urls=landing[:2],
+                lookup_ok=bool(info["closed_source"] or info["is_oa"] or candidates),
                 version=next((c["version"] for c in candidates if c.get("version")), None),
                 manual_url=_web_url(info["manual_url"]) or (candidates[0]["url"] if candidates else None)))
 

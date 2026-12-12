@@ -345,6 +345,23 @@ class FetchTests(unittest.TestCase):
             result = oa_fetch.fetch_open_access(DOI, self.dest, browser=self.fake_browser())
         self.assertEqual("failed", result["status"])
 
+    def test_metadata_or_empty_search_alone_never_justifies_mutual_aid(self):
+        routes = {"api.openalex.org": OAError("URLError"), "ncbi.nlm.nih.gov": j({"records": []}),
+                  "europepmc": j({"resultList": {"result": []}}), "api.crossref.org": j({"message": {"DOI": DOI}})}
+        with patch("ablesci.papers.oa_fetch._request", Router(routes)):
+            self.assertEqual("failed", oa_fetch.lookup_only(DOI)["status"])
+            result = oa_fetch.fetch_open_access(DOI, self.dest, browser=self.fake_browser())
+        self.assertEqual("failed", result["status"])
+        self.assertEqual([], self.browser_calls)
+
+    def test_negative_evidence_must_apply_to_this_doi(self):
+        wrong = j({"doi": "10.1234/other", "open_access": {"is_oa": False}})
+        with patch("ablesci.papers.oa_fetch._request", Router({"api.openalex.org": wrong})):
+            self.assertEqual("failed", oa_fetch.lookup_only(DOI)["status"])
+        match = j({"resultList": {"result": [{"doi": DOI, "isOpenAccess": "N"}]}})
+        with patch("ablesci.papers.oa_fetch._request", Router({"europepmc": match})):
+            self.assertEqual("not_oa", oa_fetch.lookup_only(DOI)["status"])
+
     def test_human_fetch_uses_visible_window(self):
         result = oa_fetch.human_fetch("https://pub.example/landing", self.dest, self.temp.name, browser=self.fake_browser())
         self.assertEqual("downloaded", result["status"])

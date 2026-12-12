@@ -236,8 +236,11 @@ def _verification_kind(item, source):
             return "ai_verified"
         if (item.get("adopt_action") or {}).get("status") == "confirmed" and local_match_ok(evidence):
             return "local_match"
-    if source == "oa" and oa_auto_keep_ok(dict(item, done_via=None, status="oa_review")):
-        return "local_match"
+    if source == "oa":
+        if (item.get("ai_verification") or {}).get("source") == "oa_review" and ai_adopt_ok(item):
+            return "ai_verified"
+        if oa_auto_keep_ok(dict(item, done_via=None, status="oa_review")):
+            return "local_match"
     return None
 
 

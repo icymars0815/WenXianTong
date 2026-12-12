@@ -15,6 +15,16 @@ kytdl start
 
 安装脚本会准备 Python 环境并运行自检。以下示例均在项目目录中执行；在 PowerShell 中可用 `.\kytdl.cmd` 代替 `kytdl`。已有安装请在当前任务结束后运行 `kytdl stop`，更新代码，再运行 `install.cmd` 和 `kytdl start`，让后台加载新功能。
 
+## 让 Codex 帮你下载
+
+默认安装只准备基础环境。想直接对 Codex 说“帮我下载这份文献清单，先找免费全文，缺的按已有授权求助”，在项目目录运行一次以下命令。
+
+```bat
+kytdl addons install codex
+```
+
+新会话可用 `$wenxiantong` 指定[文献通技能](ablesci/cli/skills/wenxiantong/SKILL.md)。技能只需本机命令行，安装不会开启积分权限。AI 用 `kytdl get 清单.txt --brief --no-wait --json` 建立任务，按返回的 `next_actions` 跟进。只允许免费渠道时加 `--mode free`。下载不会启动检索、筛选、OCR 或表格提取。
+
 ## 获取一篇或一批文献
 
 ```bat
@@ -41,31 +51,6 @@ kytdl task export <任务编号> --json
 即使整批命中本地库也会返回 `task_id`。按输入顺序查看 `文献清单.xlsx`，未取得的记录另列在 `尚未获取的文献.xlsx`。同一份 PDF 在任务的 `文献PDF` 目录只复制一次。交付目录还包括下载报告、BibTeX、RIS 和机器可读清单。后续取得文件时后台会更新交付目录，已手动修改的文件会保留并提示冲突。请指定新目录或空目录，省略 `--output` 时使用 `data/deliveries/<任务编号>/`。
 
 只查本地用 `--mode local`。默认的 `--mode auto` 先查本地和免费来源，再按已有授权处理科研通求助。可用 `--budget 100 --max-reward 20 --no-paid-download` 限定本任务总额、单篇悬赏和付费高速下载。设置额度不会开启 AI 接管。跨任务复用的条目继续按原任务的授权和预算办理。[详细操作与核验方法](AI_GUIDE.md)
-
-## 从检索到原文笔记
-
-已有 PDF 时，可以直接按任务或整个本地库建立全文索引。完成后按关键词查原文，每个命中都带文件摘要、物理页码和回看原图的命令。
-
-```bat
-kytdl research index --library --json
-kytdl research find "fermentation" --limit 5 --json
-kytdl research docs --json
-```
-
-准备新综述时，用 `kytdl research search "检索词" --json` 同时查 OpenAlex 和 PubMed，或用 `kytdl research import 清单.csv --json` 离线导入。筛选清单保留题录来源、筛选理由和修改历史。标记纳入后，`research collect` 可创建只查本地或免费全文的任务。检索、排序和笔记都不会批准积分消费。
-
-默认使用本地全文检索和 PyMuPDF。可选的 ASReview 按已有纳排判断排序，表格提取结果和扫描页仍需回看原图。详见 [筛选、全文和笔记操作](AI_GUIDE.md#研究清单与全文证据) 与 [同类项目评估](docs/RESEARCH_PROJECT_COMPARISON.md)。
-
-### 扫描件、跨页表格与检索更新
-
-本机可选识别环境使用 RapidOCR 和 img2table。第一次部署见[安装与使用](AI_GUIDE.md#扫描件与复杂表格)。以下命令可直接查看本地 PDF，不会把未核验的文件加入知识库。
-
-```bat
-kytdl research ocr --file "扫描件.pdf" --save --json
-kytdl research tables --file "扫描件.pdf" --pages 3-4 --header-rows 2 --join --save --json
-```
-
-已核验的文献可用 `kytdl research index --library --ocr --json` 补识别，检索结果中的 `origin=rapidocr` 需要对照原图。对已有筛选清单，用 `kytdl research chase <review_id>` 追踪已纳入论文的参考文献及后续引用，用 `kytdl research update <review_id>` 追加检索结果。原有判断保留，新记录先进入待定。详见[引文追踪与增量检索](AI_GUIDE.md#引文追踪与增量检索)。
 
 ## 查自己的文献库
 
@@ -98,6 +83,35 @@ kytdl library backfill --apply
 3. 网站提高悬赏或达到额度时，先看 `kytdl status` 或收件箱提示，再决定是否调整。驳回应助文件由你决定。
 
 发布前会向 Crossref 或 PubMed 独立核对原始 DOI、标题和已提供的作者。下载后会根据 PDF 检查文献身份；遇到版本、正文或书目疑点时，可查看对应条目的本地 Markdown 和 PDF 页面。更详细的核对、积分确认和异常处理见 [AI 操作指南](AI_GUIDE.md)。
+
+## 可选研究功能
+
+运行 `kytdl addons list` 查看安装情况。需要扫描件和复杂表格时运行 `kytdl addons install ocr`，需要主动学习排序时运行 `kytdl addons install asreview`。这两个命令会用 Python 3.12 准备独立环境并检查依赖。普通下载不需要安装它们。
+
+### 从检索到原文笔记
+
+已有 PDF 时，可以直接按任务或整个本地库建立全文索引。完成后按关键词查原文，每个命中都带文件摘要、物理页码和回看原图的命令。
+
+```bat
+kytdl research index --library --json
+kytdl research find "fermentation" --limit 5 --json
+kytdl research docs --json
+```
+
+准备新综述时，用 `kytdl research search "检索词" --json` 同时查 OpenAlex 和 PubMed，或用 `kytdl research import 清单.csv --json` 离线导入。筛选清单保留题录来源、筛选理由和修改历史。标记纳入后，`research collect` 可创建只查本地或免费全文的任务。检索、排序和笔记都不会批准积分消费。
+
+默认使用本地全文检索和 PyMuPDF。可选的 ASReview 按已有纳排判断排序，表格提取结果和扫描页仍需回看原图。详见 [筛选、全文和笔记操作](AI_GUIDE.md#研究清单与全文证据) 与 [同类项目评估](docs/RESEARCH_PROJECT_COMPARISON.md)。
+
+### 扫描件、跨页表格与检索更新
+
+本机可选识别环境使用 RapidOCR 和 img2table。第一次部署见[安装与使用](AI_GUIDE.md#扫描件与复杂表格)。以下命令可直接查看本地 PDF，不会把未核验的文件加入知识库。
+
+```bat
+kytdl research ocr --file "扫描件.pdf" --save --json
+kytdl research tables --file "扫描件.pdf" --pages 3-4 --header-rows 2 --join --save --json
+```
+
+已核验的文献可用 `kytdl research index --library --ocr --json` 补识别，检索结果中的 `origin=rapidocr` 需要对照原图。对已有筛选清单，用 `kytdl research chase <review_id>` 追踪已纳入论文的参考文献及后续引用，用 `kytdl research update <review_id>` 追加检索结果。原有判断保留，新记录先进入待定。详见[引文追踪与增量检索](AI_GUIDE.md#引文追踪与增量检索)。
 
 ## 数据、许可与开发
 

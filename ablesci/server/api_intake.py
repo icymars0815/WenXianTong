@@ -93,6 +93,8 @@ def route_oa_fetch(c, h, body, path, origin):
         if body.get("confirmed") is not True:
             raise ValueError("请确认保留该免费全文文件为完成")
         pipeline.oa_accept(item["id"])
+        from ablesci.papers import local_library
+        h.respond(200, dict(ok=True, needs_evidence=not local_library.tracking_key(store.get(item["id"]))))
     elif path == "/api/oa-discard":
         pipeline.oa_discard(item["id"])
     elif path == "/api/oa-skip":

@@ -347,7 +347,8 @@ def classify(item, screened_done=True):
         return done("other", "已在求助中", "无需再求助")
     if item.get("task_mode") == "free":
         return done("free_only", "任务只获取免费全文", "可重试免费来源，不发布求助")
-    if item.get("task_id") and st == "failed":
+    # A lookup error is not evidence of an OA miss, even for legacy batches.
+    if st == "failed":
         return done("oa_failed", "免费来源暂不可用", "可重试免费来源，或明确选择该条求助", False, not oa.get("retry_at"))
     zotero = item.get("zotero_check") or {}
     if zotero.get("found"):
@@ -360,8 +361,6 @@ def classify(item, screened_done=True):
         return done("unscreened", "未做免费全文筛选", "向科研通求助", True, True)
     if st == "not_oa":
         return done("not_oa", "暂未找到免费全文", "可继续向科研通求助", True, True)
-    if st == "failed":
-        return done("oa_failed", "免费全文暂未取得", "可继续向科研通求助", True, True)
     if st == "skipped":
         return done("skipped", "已改走科研通", "向科研通求助", True, True)
     if st == "needs_human":

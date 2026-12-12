@@ -1,0 +1,4 @@
+interface:
+  display_name: "文献通"
+  short_description: "通过文献通查找和交付论文 PDF，优先免费全文并跟进互助进度"
+  default_prompt: "用 $wenxiantong 帮我下载这份清单，先找免费全文，按已有授权处理缺件。"

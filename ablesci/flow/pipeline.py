@@ -277,6 +277,45 @@ def oa_auto_keep_ok(item):
     return strict or local_match_ok(item)
 
 
+def _review_oa_copy(item, path, root, body):
+    """Bind an explicit reading of an OA paper to the actual PDF, retaining the original checks."""
+    from ablesci.flow.core import is_retracted
+    from ablesci.papers import pdf_review
+    from ablesci.website.reference_check import title_agrees
+
+    v = item.get("verification") or {}
+    b = v.get("bibliography") or {}
+    doi = doi_value(item.get("doi") or "")
+    title = " ".join(str(body.get("title") or "").split())
+    digest = v.get("sha256")
+    if (body.get("confirmed") is not True or body.get("evidence", "pages") not in ("pages", "markdown")
+            or not isinstance(body.get("pages"), list) or 1 not in body["pages"]
+            or body.get("document_version") or not digest or body.get("sha256") != digest):
+        raise ValueError("请核对免费 PDF 首页并提交当前文件的 --sha256 和 --confirmed")
+    if (not title or len(title) > 500 or not doi or doi_value(str(body.get("doi") or "")) != doi
+            or doi_value(item.get("expected_doi") or doi) != doi or v.get("primary_dois") != [doi]):
+        raise ValueError("请核对首页题名和唯一的目标 DOI")
+    if (v.get("status") != "review" or review_blockers(v) or is_retracted(item.get("metadata_ref") or {}) is True
+            or any(b.get(k) in ("mismatch", "difference") for k in ("status", "title_status", "author_status", "abstract_status"))):
+        raise ValueError("书目、版本或文件存在其他疑点，不可用题名和 DOI 覆盖")
+    references = [item.get("expected_title"), item.get("title"), (item.get("submitted_reference") or {}).get("title"),
+                  (item.get("metadata_ref") or {}).get("title"), b.get("reference_title")]
+    if any(ref and not title_agrees(ref, title) for ref in references):
+        raise ValueError("所读题名与原始书目不符")
+    # With DOI-only input during a metadata outage, also require the PDF's own full title.
+    if not any(references):
+        import pymupdf
+        with pymupdf.open(path) as document:
+            embedded = (document.metadata or {}).get("title")
+        if not embedded or not title_agrees(title, embedded):
+            raise ValueError("缺少可比对的完整题名，请核对出版记录")
+    checked = pdf_review.verify_via_markdown(path, title, doi, root)
+    if checked.get("sha256") != digest or checked["status"] != "identity_match" or review_blockers(checked):
+        raise ValueError("PDF 内容、首页题名、DOI 或完整性复核未通过")
+    return dict(status="passed", source="oa_review", time=clock(), sha256=digest, title=title, doi=doi,
+                pages=[1], evidence=body.get("evidence", "pages"), title_score=checked["title_score"] / 100)
+
+
 PREPRINT_PREFIXES = ("10.1101/", "10.21203/", "10.2139/ssrn", "10.48550/arxiv", "10.20944/preprints", "10.31219/osf", "10.22541/au",
                      "10.31234/osf", "10.26434/chemrxiv", "10.1002/essoar")
 AI_REVIEW_ESCALATE_MINUTES = 15
@@ -999,7 +1038,7 @@ class Pipeline:
         title = (item.get("title") or item.get("doi") or "")[:40]
         if res["status"] != "downloaded":
             fields = dict(oa_check=check)
-            if item.get("task_id") and res["status"] == "failed":
+            if item.get("batch_id") and not item.get("request_confirmed") and res["status"] == "failed":
                 codes = {str(a.get("status")) for a in check["attempts"]}
                 transient = bool(codes & {"500", "502", "503", "504", "time cap", "TimeoutError", "URLError",
                                           "ConnectionError", "request deadline exceeded"})
@@ -1104,15 +1143,23 @@ class Pipeline:
             raise ValueError("该条目没有待审核的免费全文文件")
         return item
 
-    def oa_accept(self, item_id, *, automatic=False):
+    def oa_accept(self, item_id, *, automatic=False, review=None):
         """Accept the reviewed copy only while the file and its evidence still agree."""
         from ablesci.flow import intake
-        item = self._oa_review_item(item_id)
+        item = self.store.get(item_id) if review is not None else self._oa_review_item(item_id)
+        if review is not None and (automatic or not item or item.get("source") != "import"
+                or item.get("account_id", "default") != self.accounts.active_id
+                or (item.get("oa_check") or {}).get("status") != "downloaded"
+                or not (stage_of(item) == "oa_review" or (stage_of(item) == "done" and item.get("done_via") == "oa"))):
+            raise ValueError("仅支持当前账户待核对或已保留的免费全文")
         path = intake.completed_pdf_path(self.store, item)
+        fields = {}
+        if review is not None and path:
+            evidence = _review_oa_copy(item, path, self.store.root, review)
+            fields.update(ai_verification=evidence, title=item.get("title") or evidence["title"])
         with self.store.lock:
             current = self.store.get(item_id)
-            if (not current or stage_of(current) != "oa_review" or
-                    any(current.get(k) != item.get(k) for k in ("account_id", "doi", "pdf", "verification"))):
+            if not current or current != item or current.get("account_id", "default") != self.accounts.active_id:
                 if automatic:
                     return False
                 raise ValueError("免费全文任务已变化，请重新核对")
@@ -1130,7 +1177,7 @@ class Pipeline:
             check.pop("file_unavailable", None)
             extra = VERSION_NOTE.get(check.get("version") or "", "")
             note = "已自动保留核对通过的免费全文" + extra if automatic else "已确认保留免费全文文件"
-            self.store.update(item_id, done_via="oa", status="checked", note=note, oa_check=check, oa_auto_kept=automatic)
+            self.store.update(item_id, done_via="oa", status="checked", note=note, oa_check=check, oa_auto_kept=automatic, **fields)
         self.store.event(note + "：" + (item.get("title") or "")[:40])
         return True
 

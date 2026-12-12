@@ -364,14 +364,18 @@ class McpApi:
     def do_ai_verify(self, body):
         """The AI opened the downloaded PDF (render_pages / the file) and reports the DOI and title printed on it.
         App-side checks: AI takeover on, the same file (sha256), exact DOI, title >= publish_policy.TITLE_MIN against the
-        public record, bibliographic check not 'mismatch'. A pass lets the background flow adopt the answer."""
+        public record, bibliographic check not 'mismatch'. A pass lets the background flow adopt the answer.
+        Free copies are local only and never initiate an adoption or change website permissions."""
+        item = self.item(body.get("id"))
+        if item.get("source") == "import":
+            self.pipeline.oa_accept(item["id"], review=body)
+            return dict(ok=True, id=item["id"], passed=True, via="oa", next="已核对免费全文，查看任务交付结果")
         self.need_permission()
         prefs = self.store.snapshot().get("preferences", {})
         if not app_settings.ai_takeover(prefs, self.accounts.active_id):
             raise ValueError("仅在 AI 接管（智能模式 + MCP 网站操作）开启时可用")
         if body.get("confirmed") is not True:
             raise ValueError("请先读取 PDF 首页或本地 Markdown，读出其中的 DOI 与标题后带 confirmed=true 提交")
-        item = self.item(body.get("id"))
         if item.get("source") != "website" or not item.get("owned") or stage_of(item) != "awaiting_decision" or item.get("adopt_action"):
             raise ValueError("仅可核对本人求助中已下载、等待决定且未处理过的应助")
         v = item.get("verification") or {}

@@ -22,7 +22,7 @@ if not exist ".venv\Scripts\python.exe" (
   if errorlevel 1 exit /b 1
 )
 
-echo [install] Installing packages ...
+echo [install] Installing core download dependencies only ...
 ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r requirements-lock.txt
 if errorlevel 1 (
   echo [install] Locked versions failed; trying the version ranges in requirements.txt ...
@@ -31,5 +31,7 @@ if errorlevel 1 (
 )
 
 echo [install] Checking ...
+echo [install] Optional: kytdl addons list, kytdl addons install codex
+echo [install] OCR and ASReview are optional. Install only for research tasks.
 ".venv\Scripts\python.exe" -m ablesci doctor
 exit /b %ERRORLEVEL%

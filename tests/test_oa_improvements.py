@@ -489,6 +489,16 @@ class CacheTests(FastClock):
         _, third = self.find({"api.openalex.org": j(self.CLOSED)})
         self.assertTrue(third.calls)
 
+    def test_legacy_negative_cache_without_availability_evidence_is_rechecked(self):
+        self.find({"api.openalex.org": j(self.CLOSED)})
+        cache = oa_fetch._cache_file(self.temp.name, DOI)
+        saved = json.loads(cache.read_text("utf-8"))
+        self.assertEqual("OpenAlex", saved["result"].pop("closed_source"))
+        cache.write_text(json.dumps(saved), "utf-8")
+        result, router = self.find({"api.openalex.org": j(self.OA)})
+        self.assertTrue(router.calls)
+        self.assertTrue(result["candidates"])
+
     def test_legacy_pmc_cache_is_refreshed_without_deletion(self):
         old = dict(self.OA, ids={"pmcid": "PMC123456"})
         info, _ = self.find({"api.openalex.org": j(old)})

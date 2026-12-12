@@ -1,6 +1,5 @@
 """Authenticated CLI research operations. No website writes, paid requests or LLM calls."""
 from ablesci.flow import tasks
-from ablesci.papers import discovery, knowledge, screening
 from ablesci.papers.paste_parser import make_record
 from ablesci.papers.research_store import workspace, home
 from ablesci.server.api_search import literature_page, openalex_key
@@ -46,6 +45,8 @@ def _related(store, active):
 
 
 def handle(c, body):
+    from ablesci.papers import discovery, knowledge, screening
+
     if not isinstance(body, dict):
         raise ValueError("研究请求格式无效")
     active, store = c.accounts.active_id, c.store

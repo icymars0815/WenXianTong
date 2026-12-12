@@ -436,6 +436,9 @@ def get_row(item, batch, first_decision, now, auto=0):
     if stage == "awaiting_decision":
         return ("needs_check", True) if now - first_decision.setdefault(item["id"], now) >= DECISION_GRACE else ("adopting", False)
     if stage == "queued" and not item.get("request_confirmed"):
+        check = item.get("oa_check") or {}
+        if check.get("status") == "failed":
+            return ("screening", False) if check.get("retry_at") else ("oa_failed", True)
         if batch and batch.get("phase") == "awaiting_confirmation":
             if auto and not (batch.get("ai_auto") or batch.get("prompted")) and (item.get("request_reward") or 10) <= auto:
                 return "screening", False   # the background confirms it within a pass (it was reported too early before)
@@ -447,6 +450,7 @@ def get_row(item, batch, first_decision, now, auto=0):
 
 
 NEXT_FOR = {
+    "oa_failed": "免费来源查询失败，已暂停自动求助。稍后重试免费来源。",
     "file_unavailable": RECOVER_PDF,
     "needs_points": "kytdl confirm {batch} 看预览 -> 告诉用户要花多少积分 -> 同意后加 --confirmed",
     "needs_check": "kytdl text {id} --json 读取本地 Markdown，有疑点 kytdl pages {id} 看首页图；先检查 result 的 review_blockers；科研通文件: kytdl verify {id} --doi ... --title-file ... --confirmed（Markdown 证据需 --evidence markdown --sha256 ...）；"
@@ -455,7 +459,7 @@ NEXT_FOR = {
     "download_failed": "kytdl retry {id}（AI 直接重试；同一文件高速费只扣一次）；连续 2 次仍失败再把 note 告诉用户",
 }
 FINAL_OK = ("done", "not_requested")
-NEEDS_ACTION = ("needs_points", "needs_check", "needs_person", "download_failed",
+NEEDS_ACTION = ("needs_points", "needs_check", "needs_person", "download_failed", "oa_failed",
                 "reference_mismatch", "file_unavailable", "needs_reference")
 
 
@@ -606,6 +610,7 @@ def get_result_row(client, item, status):
 
 
 def task_options(parser):
+    parser.add_argument("--brief", action="store_true", help="follow a persistent task and return compact results with next_actions")
     parser.add_argument("--name", help="project name")
     parser.add_argument("--output", help="new or empty delivery directory")
     parser.add_argument("--budget", type=int, help="total point ceiling including paid downloads")
@@ -617,6 +622,7 @@ def task_options(parser):
 
 def cmd_task(client, args):
     action = getattr(args, "action", "create")
+    brief = getattr(args, "brief", False)
     body = dict(action=action, task_id=getattr(args, "target", None))
     if action != "create" and (args.name or args.output or args.mode or args.paper_version or args.no_paid_download):
         raise ValueError("名称、输出目录、模式、版本与付费通道设置仅在创建任务时生效")
@@ -656,7 +662,7 @@ def cmd_task(client, args):
         last = None
         while result.get("running") and time.monotonic() < deadline:
             current = (result["counts"], result["budget"])
-            if current != last and not wait_get:
+            if current != last and not wait_get and not brief:
                 event = dict(event="progress", task_id=body["task_id"], counts=result["counts"], done=result["done"],
                              total=result["total"], running=result["running"])
                 print(json_text(event) if args.json else str(event), flush=True)
@@ -667,6 +673,9 @@ def cmd_task(client, args):
             body["action"] = "export"
             result = request()
         result["event"] = "timeout" if result.get("running") else "finished"
+    if brief:
+        from ablesci.cli.download_summary import brief as summarize
+        result = summarize(result)
     if not result.get("ok"):
         result["error"] = result.get("export_error") or "任务未能完成"
         return result, BUSINESS
@@ -674,7 +683,8 @@ def cmd_task(client, args):
 
 
 def cmd_get(client, args):
-    if any(getattr(args, k, None) is not None for k in ("name", "output", "budget", "max_reward", "mode", "paper_version")) or getattr(args, "no_paid_download", False):
+    if (getattr(args, "brief", False) or getattr(args, "no_paid_download", False)
+            or any(getattr(args, k, None) is not None for k in ("name", "output", "budget", "max_reward", "mode", "paper_version"))):
         return cmd_task(client, args)
     reply = import_source(client, args, start=True)
     batch_id = reply.get("batch_id")
@@ -713,6 +723,8 @@ def cmd_get(client, args):
         hints.append(LOCAL_LOOKUP_HINT)
     if any(r["status"] == "file_unavailable" for r in out):
         hints.append(RECOVER_PDF)
+    if any(r["status"] == "oa_failed" for r in out):
+        hints.append(NEXT_FOR["oa_failed"])
     if any(r["status"] == "download_failed" for r in out):
         hints.append("download_failed：已有人应助但下载中断，运行 kytdl retry <id> 重试；连续 2 次仍失败再告诉用户")
     if any(r.get("reason") == "daily_cap_reached" for r in out):
@@ -824,7 +836,7 @@ def cmd_verify(client, args):
     reply = client.post("/api/mcp/ai-verify", {"id": args.id, "doi": args.doi, "title": read_title(args), "pages": pages,
                                              "confirmed": args.confirmed, "evidence": args.evidence, "sha256": args.sha256,
                                              "document_version": args.document_version})
-    if reply.get("passed"):
+    if reply.get("passed") and reply.get("via") != "oa":
         reply = dict(reply, next="后台会自动采纳；kytdl wait %s --until done 或稍后 kytdl inbox" % args.id)
     return dict(reply, ok=reply.get("passed", False)), OK if reply.get("passed") else BUSINESS
 
@@ -893,7 +905,10 @@ def cmd_resolve(client, args):
     Only after the user agreed (the AI showed what the first page says); request spends nothing by itself."""
     if not args.confirmed:
         return dict(ok=False, error="先看首页图（kytdl pages），确认是不是同一篇后加 --confirmed", id=args.id, decision=args.decision), BUSINESS
-    client.post("/api/oa-accept" if args.decision == "keep" else "/api/oa-discard", {"id": args.id, "confirmed": True})
+    reply = client.post("/api/oa-accept" if args.decision == "keep" else "/api/oa-discard", {"id": args.id, "confirmed": True})
+    if args.decision == "keep" and (reply or {}).get("needs_evidence"):
+        return dict(ok=True, id=args.id, decision="keep", needs_evidence=True,
+                    next="文件已保留。任务交付和归档仍需核对首页，使用 kytdl verify 提交实读 DOI、题名和 text 的 SHA256"), NEEDS
     nxt = "kytdl result %s 取路径" % args.id if args.decision == "keep" else "回到求助队列：kytdl confirm <batch_id> 预览积分"
     return dict(ok=True, id=args.id, decision=args.decision, next=nxt), OK
 
@@ -921,6 +936,11 @@ def parser():
     from ablesci.server.app_info import APP_VERSION
     p.add_argument("--version", action="version", version="kytdl " + APP_VERSION)
     sub = p.add_subparsers(dest="command", required=True)
+    from ablesci.cli import addons
+    s = sub.add_parser("addons", parents=[common], help="list optional components or install one explicitly")
+    s.add_argument("action", nargs="?", choices=("list", "install"), default="list")
+    s.add_argument("addon", nargs="?", choices=("codex", *addons.WORKERS))
+    s.set_defaults(run=addons.run)
     research.commands(sub, common, cmd_research)
     sub.add_parser("status", parents=[common]).set_defaults(run=cmd_status)
     s = sub.add_parser("check", parents=[common], help="read-only Crossref/PubMed existence and original citation check; never spends points")
@@ -991,7 +1011,7 @@ def parser():
     s = sub.add_parser("get", parents=[common], help="AI workflow: import a list (file, - for stdin, or DOIs/text) and wait for results")
     s.add_argument("source", help="file, '-' for stdin, or the references / DOIs themselves")
     s.add_argument("--wait", type=int, default=GET_WAIT_DEFAULT, help="seconds to wait for results, max 600 (the rest continues in the background)")
-    s.add_argument("--no-wait", action="store_true", help="return the batch id at once; follow it with kytdl watch")
+    s.add_argument("--no-wait", action="store_true", help="return at once; follow with watch or task watch for a task")
     task_options(s)
     s.set_defaults(run=cmd_get, allow_text=True)
     s = sub.add_parser("task", parents=[common], help="create, follow, review and export a persistent literature task")
@@ -1022,14 +1042,14 @@ def parser():
     s.add_argument("--limit", type=int, default=100)
     s.add_argument("--all", action="store_true", help="include results already told")
     s.set_defaults(run=cmd_inbox)
-    s = sub.add_parser("verify", parents=[common], help="report the DOI and title you read on the downloaded PDF (AI takeover); a pass lets the app adopt")
+    s = sub.add_parser("verify", parents=[common], help="verify an OA PDF locally or report the DOI and title on a website answer")
     s.add_argument("id")
     s.add_argument("--doi", required=True)
     s.add_argument("--title", help="the title as read on the PDF")
     s.add_argument("--title-file", help="read the title from a UTF-8 file, or - for stdin (safer under cmd.exe)")
     s.add_argument("--pages", default="1", help="pages you looked at, e.g. 1,2")
     s.add_argument("--evidence", choices=("pages", "markdown"), default="pages", help="original page images, or local kytdl text evidence")
-    s.add_argument("--sha256", help="required with --evidence markdown: hash from kytdl text")
+    s.add_argument("--sha256", help="required for OA or Markdown: hash from kytdl text")
     s.add_argument("--document-version", choices=("acceptedVersion", "submittedVersion"), help="AI reviewed a manuscript's version and will disclose it; does not override a different DOI")
     s.add_argument("--confirmed", action="store_true", help="you really read the PDF or its local Markdown evidence")
     s.set_defaults(run=cmd_verify)

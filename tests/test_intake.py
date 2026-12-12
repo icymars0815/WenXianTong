@@ -128,7 +128,10 @@ class Flow(unittest.TestCase):
         batch = intake.public_batches(self.store.snapshot(), "default", {}, 100)[0]
         self.assertEqual("awaiting_confirmation", batch["phase"])
         rows = {r["id"]: r for r in batch["items"]}
-        self.assertTrue(rows[a]["checked"] and rows[d]["checked"])
+        self.assertTrue(rows[a]["checked"])
+        self.assertFalse(rows[d]["checked"])
+        self.assertTrue(rows[d]["selectable"])
+        self.assertEqual("oa_failed", rows[d]["code"])
         self.assertFalse(rows[b]["checked"] or rows[c]["checked"])
         self.assertEqual("no_doi", rows[c]["code"])
         self.assertFalse(rows[c]["selectable"])

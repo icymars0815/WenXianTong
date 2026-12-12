@@ -112,6 +112,7 @@ def _source(row, item, archive):
         authors = "; ".join(str(a) for a in authors)
     return dict(number=row["number"], origin=row["origin"], duplicate_of=row.get("duplicate_of"), id=row.get("id"),
                 batch_id=item.get("batch_id"), owner_task=item.get("task_id"),
+                oa_status=(item.get("oa_check") or {}).get("status"),
                 original=ref.get("raw", ""), doi=ref["doi"] or archive.get("doi", ""),
                 title=archive.get("title") or b.get("reference_title") or item.get("title") or ref["title"],
                 year=archive.get("year") or b.get("reference_year") or meta.get("year") or ref.get("year", ""),
@@ -147,15 +148,19 @@ def _progress(item, data):
             return "screening", "正在筛查免费来源", ""
         if check.get("retry_at"):
             return "screening", note, check["retry_at"]
-        if oa == "failed" and item.get("task_id"):
-            return "attention", note or "免费来源暂不可用", "kytdl task resume " + item["task_id"]
+        if oa == "failed":
+            retry = "kytdl task resume " + item["task_id"] if item.get("task_id") else ""
+            return "attention", note or "免费来源暂不可用", retry
         if oa == "needs_human":
             return "needs_human", "需本人在来源网站完成验证", ""
         if item.get("task_mode") == "free":
             return "free_miss", note or "未取得免费全文", "可稍后重试免费来源"
-        if not intake.classify(item)["checked"]:
-            return "attention", intake.classify(item)["advice"], ""
-        amount = item.get("request_reward") or intake.default_reward(data.get("preferences", {}))
+        recommendation = intake.classify(item)
+        if not recommendation["checked"]:
+            return "attention", recommendation["advice"], ""
+        if any(b["id"] == item.get("batch_id") and not b.get("screening_done_at") for b in data["batches"]):
+            return "screening", "正在等待本批次完成免费筛查", ""
+        amount = _reward(item, data)
         problem = task_budget.block(data, item.get("account_id", "default"), "publish:" + iid, amount, confirming=True)
         if problem:
             return "task_budget", problem, "核对任务额度"
@@ -163,6 +168,11 @@ def _progress(item, data):
     if stage in ("fulfilled", "downloading"):
         return "downloading", note, ""
     return "waiting_answer", note, ""
+
+
+def _reward(item, data):
+    account = data.get("account_metrics", {}).get(item.get("account_id", "default"), {})
+    return item.get("request_reward") or intake.default_reward(data.get("preferences", {}), account.get("points"))
 
 
 @lru_cache(maxsize=512)
@@ -198,8 +208,12 @@ def _row(store, data, task, raw, item, archive):
             return dict(row, status="needs_check", reason="缺少通过核对的 PDF 证据", next=f"kytdl result {item['id']} --json")
     elif item:
         state, note, action = _progress(item, data)
+        if stage_of(item) == "oa_review":
+            row["via"] = "oa"
         if item.get("task_id") != task["id"] and state == "needs_points":
             action = "该文献已在其他清单，须按原任务单独处理"
+        if state == "needs_points":
+            row["reward"] = _reward(item, data)
         return dict(row, status=state, reason=note, next=action)
     elif origin in ("local_miss", "needs_reference"):
         return dict(row, status=origin, reason=raw.get("note", ""))
@@ -228,12 +242,13 @@ def report(store, data, task):
               for row, archive in zip(task["rows"], archives)]
     counts = Counter(p["status"] for p in papers)
     budget = task_budget.ledger(data, task)
-    counted, copies = set(), {}
+    charges_by_id, copies = {}, {}
+    for entry in budget["entries"]:
+        charges_by_id.setdefault(entry["id"], []).append(entry)
     for p in papers:
-        charges = [e for e in budget["entries"] if e["id"] == p["id"] and p["id"] not in counted]
+        charges = charges_by_id.pop(p["id"], ())
         p.update(label=delivery.LABELS[p["status"]], spent=sum(e["point"] for e in charges if not e["pending"]),
                  pending=sum(e["point"] for e in charges if e["pending"]))
-        counted.add(p["id"])
         if p["status"] == "done":
             p["pdf"] = copies.setdefault(p["sha256"], delivery.filename(p))
     return dict(task_id=task["id"], name=task["name"], mode=task["mode"], version=task["version"],
