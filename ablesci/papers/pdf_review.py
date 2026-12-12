@@ -131,13 +131,55 @@ def audit_markdown(md_path, title, doi, metadata=None, pdf_path=None, title_min=
                     reason="Markdown、转换索引或原 PDF 完整性校验失败；需重新转换后审核")
 
 
+def inspect_pages(path, expected_sha256):
+    """Check the actual bytes and render every page. This cannot prove the paper is unabridged."""
+    flags, rendered, pages = [], 0, 0
+    try:
+        raw = Path(path).read_bytes()
+        if not expected_sha256 or hashlib.sha256(raw).hexdigest() != expected_sha256:
+            raise ValueError("digest changed")
+        with pymupdf.open(stream=raw, filetype="pdf") as doc:
+            pages = doc.page_count
+            if not pages or doc.needs_pass or doc.is_repaired or not doc.is_pdf:
+                raise ValueError("damaged PDF")
+            for index, page in enumerate(doc):
+                scale = 160 / max(page.rect.width, page.rect.height)
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csGRAY, alpha=False)
+                if min(pix.width, pix.height) < 1:
+                    raise ValueError("empty page")
+                rendered += 1
+                if index not in (0, pages - 1):
+                    continue
+                text = page.get_text(sort=True)
+                if re.search(r"(?im)^\s*(?:(?:article|sample|free|limited|first page)\s+preview(?:\s+only)?|"
+                             r"preview only|this is a preview of subscription content|purchase (?:the )?full (?:article|text)"
+                             r"|仅供预览|试读版)(?:\s*[.。]|\s*$)", text):
+                    flags.append("preview")
+                if index == pages - 1:
+                    for number, total in re.findall(r"(?im)^\s*page\s+(\d{1,5})\s+of\s+(\d{1,5})\s*$", text):
+                        if int(number) == pages and int(total) > pages:
+                            flags.append("missing_pages")
+    except Exception:
+        flags.append("unreadable_pdf")
+    return dict(status="review" if flags else "no_issue_detected", pages=pages, rendered=rendered,
+                flags=list(dict.fromkeys(flags)), scope="all_pages_render_and_boundary_text")
+
+
 def verify_via_markdown(path, title, doi, root, metadata=None):
     """Production order: PDF conversion -> persisted Markdown -> deterministic software review -> AI if uncertain."""
     digest = None
     try:
         digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
         exported = export_review(path, root, "auto-" + digest[:20], expected_sha256=digest)
-        return audit_markdown(exported["path"], title, doi, metadata, pdf_path=path)
+        result = audit_markdown(exported["path"], title, doi, metadata, pdf_path=path)
+        check = inspect_pages(path, digest)
+        result.update(completeness=check, completeness_checked=True, identity_status=result["status"])
+        if check["flags"]:
+            result["review_blockers"] = list(dict.fromkeys(result.get("review_blockers", []) + check["flags"]))
+            if result["status"] == "identity_match":
+                result["status"] = "review"
+            result["reason"] = "全文可读性或完整性存疑（" + ", ".join(check["flags"]) + "）。" + result.get("reason", "")
+        return result
     except Exception:
         return dict(status="invalid", title_score=0, primary_dois=[], verified_from="markdown", sha256=digest,
                     reason="PDF 无法转换为可审核 Markdown，请 AI 检查原文件")

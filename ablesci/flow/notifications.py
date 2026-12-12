@@ -25,7 +25,7 @@ AI_RECENT_SECONDS = 30 * 60
 # relays to the person. Progress notices (a new answer, a failed sync) are only recorded in the event list.
 PROGRESS_KINDS = ("applied", "sync_failed")
 FINAL_KINDS = ("download_ok", "oa_ok")   # a paper's final good result; it supersedes earlier unread problems for that paper
-INBOX_KEEP = 200   # an MCP call this recent means an AI harness is driving: no pop-ups, it reads needs_attention instead
+INBOX_KEEP = 200   # recent history, plus all older unread results
 
 
 def defaults():
@@ -124,6 +124,7 @@ class Notifier:
         cutoff = (datetime.now().astimezone() - timedelta(minutes=10)).isoformat(timespec="seconds")
         for old in inbox[-10:]:
             if (not old.get("acked") and old.get("time", "") >= cutoff and min(len(old.get("message") or ""), len(message or "")) >= 10
+                    and (not key.startswith("batch:") or old.get("key") == key)
                     and (old["message"] in message or message in old["message"])):
                 if len(message) > len(old["message"]):
                     old.update(message=message, kind=kind, title=title)
@@ -141,7 +142,9 @@ class Notifier:
         inbox.append(dict(seq=seq, time=datetime.now().astimezone().isoformat(timespec="seconds"), kind=kind, title=title,
                           message=message, key=key, item_id="" if key.startswith("batch:") else target,
                           batch_id=target if key.startswith("batch:") else "", acked=False))
-        del inbox[:-INBOX_KEEP]
+        # Keep every unread result, including those older than the history window.
+        if len(inbox) > INBOX_KEEP:
+            inbox[:-INBOX_KEEP] = [e for e in inbox[:-INBOX_KEEP] if not e.get("acked")]
 
     def inbox(self, include_acked=False):
         with self.lock:

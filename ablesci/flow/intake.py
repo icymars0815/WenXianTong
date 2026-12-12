@@ -12,7 +12,7 @@ from ablesci.flow.pipeline import stage_of
 from ablesci.papers import local_library
 from ablesci.system import applog
 from ablesci.website import publish_policy as pp, reference_check
-from ablesci.flow import settings as app_settings
+from ablesci.flow import settings as app_settings, task_budget
 
 REWARD_STEPS = (10, 20, 30, 50, 80, 100, 150, 200)
 REWARD_MIN = 10
@@ -111,7 +111,7 @@ def completed_pdf_path(store, item):
         return None
 
 
-def queue_record(store, record, account_id, batch_id=None):
+def queue_record(store, record, account_id, batch_id=None, *, task=None):
     """Register/match one item after a local archive miss."""
     title, doi = record["title"], record["doi"]
     with store.lock:
@@ -146,9 +146,11 @@ def queue_record(store, record, account_id, batch_id=None):
                       request_confirmed=False, submitted_reference=original)
         if batch_id is not None:
             fields["batch_id"] = batch_id
+        if task:
+            fields.update(task_id=task["id"], task_mode=task["mode"], task_version=task["version"])
         if unavailable:
             fields["recovery_of"] = unavailable
-        return dict(id=store.add(title, doi, ignored_import_ids=unavailable + title_only, **fields), existing=False)
+        return dict(id=store.add(title, doi, ignored_import_ids=unavailable + title_only, defer_save=bool(task), **fields), existing=False)
 
 
 def use_local_result(store, item):
@@ -256,7 +258,8 @@ def _items_of(by_id, batch):
 
 
 def screening_candidate(item):
-    return (item.get("source") == "import" and bool(item.get("doi")) and not item.get("oa_check") and not item.get("pdf")
+    check = item.get("oa_check")
+    return (item.get("source") == "import" and bool(item.get("doi")) and (not check or bool(check.get("retry_at"))) and not item.get("pdf")
             and item.get("request_confirmed") is not True and stage_of(item) == "queued")
 
 
@@ -264,19 +267,26 @@ def next_screening(store, oa_first=True, notifier=None):
     """Item id to screen next (marked as screened immediately), or None; a batch with nothing left is finished."""
     finished = []
     with store.lock:
-        by_id = {item["id"]: item for item in store.data["items"]} if oa_first else {}
+        by_id = {item["id"]: item for item in store.data["items"]}
         for batch in store.data.get("batches", []):
             if batch.get("screening_done_at"):
                 continue
-            if oa_first:
+            if oa_first or batch.get("origin") == "task":
+                waiting = False
                 for item in _items_of(by_id, batch):
                     if screening_candidate(item):
+                        retry_at = (item.get("oa_check") or {}).get("retry_at")
+                        if retry_at and retry_at > now():
+                            waiting = True
+                            continue
                         # An interrupted worker may have marked the item before saving its result.
                         # Pipeline.screen_step serializes workers, so a still-missing result is retryable.
                         if item["id"] not in batch["screened"]:
                             batch["screened"].append(item["id"])
                             store.save()
                         return item["id"]
+                if waiting:
+                    continue
             batch["screening_done_at"] = now()
             finished.append(batch["id"])
         if finished:
@@ -335,6 +345,10 @@ def classify(item, screened_done=True):
         return done("no_doi", "无 DOI，无法自动筛选", "请补充 DOI 或手动求助")
     if stage != "queued":
         return done("other", "已在求助中", "无需再求助")
+    if item.get("task_mode") == "free":
+        return done("free_only", "任务只获取免费全文", "可重试免费来源，不发布求助")
+    if item.get("task_id") and st == "failed":
+        return done("oa_failed", "免费来源暂不可用", "可重试免费来源，或明确选择该条求助", False, not oa.get("retry_at"))
     zotero = item.get("zotero_check") or {}
     if zotero.get("found"):
         if zotero.get("has_pdf"):
@@ -482,6 +496,7 @@ def prepare_confirm(store, batch_id, item_ids, rewards, points, account_id):
             if not classify(item)["selectable"]:
                 raise ValueError("《%s》当前不能求助（无 DOI、已有免费全文或已在求助中）" % (item.get("title") or "?")[:30])
             chosen.append((dict(item), validate_reward(rewards.get(iid, item.get("request_reward") or default_reward(prefs, points)), points)))
+        task_budget.validate(store.data, account_id, [(item["id"], r) for item, r in chosen])
         return chosen
 
 
@@ -508,6 +523,7 @@ def confirm(store, batch_id, item_ids, rewards, points, session, account_id):
             if not classify(item)["selectable"]:
                 raise ValueError("《%s》当前不能求助（无 DOI、已有免费全文或已在求助中）" % (item.get("title") or "?")[:30])
             chosen.append((iid, validate_reward(rewards.get(iid, item.get("request_reward") or default_reward(prefs, points)), points)))
+        task_budget.validate(store.data, account_id, chosen)
         if isinstance(points, int) and not isinstance(points, bool):
             reserve = pp.raise_settings(prefs)["reserve"]
             total = sum(r for _, r in chosen)
@@ -540,6 +556,7 @@ def requeue_item(store, item, reward, points, who="用户"):
             raise ValueError("仅可重新排队尚未发布、没有文件的求助")
         if reward is not None:
             reward = validate_reward(reward, points)
+            task_budget.validate(store.data, target.get("account_id", "default"), [(item["id"], reward)])
         history = (target.get("publish_history") or [])[-4:]
         if target.get("publish_check"):
             history.append(dict(target["publish_check"], requeued=now()))

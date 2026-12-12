@@ -21,7 +21,7 @@ def bib_fields(text):
     """Read quoted/braced fields, including nested braces in a title."""
     fields = {}
     cursor = 0
-    while match := re.search(r"\b(doi|title|author|year)\s*=\s*", text[cursor:], re.I):
+    while match := re.search(r"\b(doi|title|author|year|journal)\s*=\s*", text[cursor:], re.I):
         key = match[1].lower()
         start = cursor + match.end()
         if start >= len(text):
@@ -139,13 +139,30 @@ def split_blocks(text):
     return blocks
 
 
-def parse_references(text):
+def parse_references(text, *, preserve_rows=False):
     blocks = split_blocks(text)
+    if preserve_rows:
+        # A DOI list with a malformed line must not attach it as the next paper's title.
+        lines = [s.strip() for s in text.splitlines() if s.strip()]
+        if any(doi_value(s) and re.fullmatch(r"(?i)(?:https?://(?:dx\.)?doi\.org/|doi\s*:\s*)?10\.\S+", s)
+               for s in lines) and all(doi_value(s) or not parse_block(s)["title"] for s in lines):
+            blocks = lines
     records, seen = [], set()
     for block in blocks:
         if not block.strip():
             continue
         record = parse_block(block)
+        if preserve_rows:
+            record["raw"] = block.strip()[:2000]
+            if record["format"] == "BibTeX":
+                record["journal"] = bib_fields(block).get("journal", "")[:500]
+            elif record["format"] == "RIS/NBIB":
+                journal = re.search(r"(?m)^\s*(?:JO|JF|JT|T2|TA)\s+-\s*(.+)$", block)
+                record["journal"] = journal[1].strip()[:500] if journal else ""
+            records.append(record)
+            if len(records) > 200:
+                raise ValueError("每次最多导入 200 条，请分批提交")
+            continue
         if not (record["title"] or record["doi"]):
             continue
         key = record["doi"] or (record["title"].casefold(), tuple(record["authors"]), record.get("year"))

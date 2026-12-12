@@ -468,6 +468,7 @@ class Store:
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self._site_spending_locks = {}
+        self.delivery_lock = threading.Lock()
         self.log = AppLog(self.root / "logs")
         self.file = self.root / "queue.json"
         recovered = False
@@ -551,7 +552,7 @@ class Store:
         with self.lock:
             return [dict(item) for item in self._duplicates(title, doi_value(doi), "import", {"account_id": account_id})]
 
-    def add(self, title="", doi="", source="import", *, ignored_import_ids=(), **fields):
+    def add(self, title="", doi="", source="import", *, ignored_import_ids=(), defer_save=False, **fields):
         with self.lock:
             doi = doi_value(doi)
             for item in self._duplicates(title, doi, source, fields):
@@ -561,7 +562,8 @@ class Store:
                         source=source, status="ready", created=now(), verification=None)
             item.update(fields)
             self.data["items"].append(item)
-            self.save()
+            if not defer_save:
+                self.save()
             return item["id"]
 
     def update(self, item_id, **fields):

@@ -1,6 +1,8 @@
 """Server-side half of the harness (MCP / CLI) integration: /api/mcp/* endpoints.
 Anything that must not be forgeable by an external harness lives here: confirm tokens, permission checks, path confinement.
 Nothing here changes download/highspeed mode, AI settings, MCP permission, or reveals credentials. Confirmed MCP requests are processed by the bounded background pipeline."""
+import hashlib
+import json
 import re
 import secrets
 import threading
@@ -34,31 +36,56 @@ class ConfirmTokens:
         self.ttl, self.clock = ttl, clock
         self.lock = threading.Lock()
         self.items = {}
+        self.previews = {}
+
+    def cli_token(self, binding, rows, *, confirming, preview_id=None):
+        """A separate CLI invocation may only consume the preview that the user saw."""
+        key = binding[:2]
+        receipt = hashlib.sha256(json.dumps([binding, rows], sort_keys=True).encode()).hexdigest()[:16]
+        with self.lock:
+            current = self.clock()
+            self.previews = {k: v for k, v in self.previews.items() if v[2] > current}
+            previous = self.previews.get(key)
+            if confirming:
+                if not previous or previous[:2] != (binding, rows):
+                    self.previews.pop(key, None)
+                    raise ValueError("缺少有效预览，或条目、版本、悬赏已改变。请去掉 --confirmed 重新预览")
+                if (preview_id is not None or previous[4]) and receipt != preview_id:
+                    raise ValueError("预览编号不符或近期有多份预览，请核对后用 --preview-id 指定已同意的预览")
+                return self.previews.pop(key)[3], receipt
+            ambiguous = bool(previous and (previous[4] or previous[:2] != (binding, rows)))
+            self.items = {t: v for t, v in self.items.items() if v[1] > current}
+            if previous:
+                self.items.pop(previous[3], None)
+            token = secrets.token_urlsafe(24)
+            self.items[token] = (binding, current + self.ttl, rows)
+            self.previews[key] = (binding, rows, current + self.ttl, token, ambiguous)
+            return token, receipt
 
     @staticmethod
     def binding(batch_id, account_id, chosen):
         return (batch_id, account_id, tuple(sorted((iid, int(reward)) for iid, reward in chosen)))
 
-    def issue(self, binding):
+    def issue(self, binding, rows=None):
         with self.lock:
             now_ = self.clock()
             self.items = {t: v for t, v in self.items.items() if v[1] > now_}
             token = secrets.token_urlsafe(24)
-            self.items[token] = (binding, now_ + self.ttl)
+            self.items[token] = (binding, now_ + self.ttl, rows)
             return token
 
-    def consume(self, token, batch_id, account_id):
+    def consume(self, token, batch_id, account_id, *, with_rows=False):
         """Return the bound (item, reward) pairs; the token is spent either way once it was found."""
         with self.lock:
             entry = self.items.pop(token, None) if isinstance(token, str) else None
         if entry is None:
             raise ValueError("确认令牌无效或已使用；请重新预览")
-        binding, expires = entry
+        binding, expires, rows = entry
         if self.clock() > expires:
             raise ValueError("确认令牌已过期；请重新预览")
         if binding[0] != batch_id or binding[1] != account_id:
             raise ValueError("确认令牌与导入记录或账户不符；请重新预览")
-        return binding[2]
+        return (binding[2], rows) if with_rows else binding[2]
 
 
 def redact(text, root=None):
@@ -75,6 +102,7 @@ class McpApi:
         self.store, self.accounts, self.pipeline, self.monitor = store, accounts, pipeline, monitor
         self.session = session
         self.tokens = tokens or ConfirmTokens()
+        self.inbox_pages = {}
 
     # ---- shared ----
     def allowed(self):
@@ -106,27 +134,47 @@ class McpApi:
             raise ValueError("不支持该操作")
         return method(body)
 
+    def do_task(self, body):
+        from ablesci.flow import tasks
+        return tasks.handle(self.store, self.accounts.active_id, self.pipeline, body)
+
     # ---- two-step confirmation ----
-    def do_confirm_preview(self, body):
-        chosen = intake.prepare_confirm(self.store, body.get("batch_id"), body.get("item_ids"), body.get("rewards"), self.points(), self.accounts.active_id)
-        binding = ConfirmTokens.binding(body.get("batch_id"), self.accounts.active_id, [(i["id"], r) for i, r in chosen])
-        token = self.tokens.issue(binding)
-        rows = [dict(id=i["id"], title=i.get("title", ""), doi=i.get("doi", ""), reward=r, version=(i.get("oa_check") or {}).get("version") or "",
+    @staticmethod
+    def preview_rows(chosen):
+        return [dict(id=i["id"], title=i.get("title", ""), doi=i.get("doi", ""), reward=r,
+                     version=(i.get("oa_check") or {}).get("version") or "",
                      retracted=bool(intake.classify(i)["retracted"])) for i, r in chosen]
+
+    def do_confirm_preview(self, body):
+        active = self.accounts.active_id
+        chosen = intake.prepare_confirm(self.store, body.get("batch_id"), body.get("item_ids"), body.get("rewards"), self.points(), active)
+        binding = ConfirmTokens.binding(body.get("batch_id"), active, [(i["id"], r) for i, r in chosen])
+        rows = self.preview_rows(chosen)
+        receipt = None
+        if body.get("cli_action") in ("preview", "confirm"):
+            token, receipt = self.tokens.cli_token(binding, rows, confirming=body["cli_action"] == "confirm",
+                                                    preview_id=body.get("preview_id"))
+        else:
+            token = self.tokens.issue(binding, rows)
         return dict(batch_id=body["batch_id"], items=rows, estimated_points=sum(r for _, r in chosen), points_now=self.points(),
-                    confirm_token=token, expires_in=self.tokens.ttl, permission=self.allowed(), session=bool(self.session()))
+                    confirm_token=token, preview_id=receipt, expires_in=self.tokens.ttl, permission=self.allowed(), session=bool(self.session()))
 
     def do_confirm(self, body):
         self.need_permission()
         if body.get("confirmed") is not True:
             raise ValueError("请先向用户展示预览，并在确认后带 confirmed=true")
-        bound = self.tokens.consume(body.get("confirm_token"), body.get("batch_id"), self.accounts.active_id)
+        active = self.accounts.active_id
+        bound, rows = self.tokens.consume(body.get("confirm_token"), body.get("batch_id"), active, with_rows=True)
         ids = [iid for iid, _ in bound]
         if body.get("item_ids") is not None and sorted(body["item_ids"]) != sorted(ids):
             raise ValueError("条目与预览不一致；请重新预览")
         if isinstance(body.get("rewards"), dict) and any(dict(bound).get(k) != v for k, v in body["rewards"].items()):
             raise ValueError("悬赏与预览不一致；请重新预览")
-        count = intake.confirm(self.store, body["batch_id"], ids, dict(bound), self.points(), self.session(), self.accounts.active_id)
+        with self.store.lock:
+            chosen = intake.prepare_confirm(self.store, body["batch_id"], ids, dict(bound), self.points(), active)
+            if active != self.accounts.active_id or sorted(rows, key=lambda r: r["id"]) != self.preview_rows(chosen):
+                raise ValueError("条目已改变，请重新预览")
+            count = intake.confirm(self.store, body["batch_id"], ids, dict(bound), self.points(), self.session(), active)
         for iid in ids:
             self.store.update(iid, request_mcp_auto_publish=True)
         self.kick()
@@ -384,13 +432,35 @@ class McpApi:
     def do_inbox(self, body):
         """Results waiting to be told to the person. ack: list of seq numbers, or true for everything returned."""
         notifier = self.notifier()
-        entries = notifier.inbox(include_acked=body.get("all") is True)
+        limit, before = body.get("limit", 100), body.get("before")
+        if type(limit) is not int or not 1 <= limit <= 100 or (before is not None and (type(before) is not int or before < 1)):
+            raise ValueError("limit 须为 1 到 100，before 须为正整数")
         ack = body.get("ack")
-        if ack is True:
-            notifier.ack([e["seq"] for e in entries])
-        elif isinstance(ack, list):
-            notifier.ack([s for s in ack if isinstance(s, int) and not isinstance(s, bool)])
-        return dict(entries=entries[-100:], unread=len(notifier.inbox()))
+        with notifier.lock:
+            active = self.accounts.active_id
+            entries = notifier.inbox(include_acked=body.get("all") is True)
+            if before is not None:
+                entries = [e for e in entries if e["seq"] < before]
+            page = entries[-limit:]
+            acknowledged = 0
+            if ack == "last_page":
+                shown = self.inbox_pages.pop(active, None)
+                if shown is None:
+                    raise ValueError("请先运行 kytdl inbox 查看消息，或用 --ack-seq 指定已告知的序号")
+                # An entry's message can have been extended by a later notification.
+                page = [e for e in entries if shown.get(e["seq"]) == e["message"]]
+                acknowledged = notifier.ack([e["seq"] for e in page])
+            elif ack is True:
+                acknowledged = notifier.ack([e["seq"] for e in page])
+            elif isinstance(ack, list):
+                if any(type(s) is not int or s <= 0 for s in ack):
+                    raise ValueError("消息序号须为正整数")
+                page = [e for e in entries if e["seq"] in ack]
+                acknowledged = notifier.ack(ack)
+            elif body.get("remember") is True:
+                self.inbox_pages[active] = {e["seq"]: e["message"] for e in page}
+            cursor = page[0]["seq"] if page and entries[0]["seq"] < page[0]["seq"] else None
+            return dict(entries=page, unread=len(notifier.inbox()), next_before=cursor, acknowledged=acknowledged)
 
     # ---- re-queue / change reward of a confirmed but unpublished request ----
     def do_requeue(self, body):
@@ -429,7 +499,7 @@ class McpApi:
             acquisition=acquisition,
             local_path=str(path) if path else "", original_filename=item.get("original_filename", ""), local_filename=item.get("local_filename", "") or (path.name if path else ""),
             size_bytes=size,
-            verification=dict({k: v.get(k) for k in ("status", "reason", "title_score", "primary_dois", "pages", "title_text_order", "title_critical_tokens", "document_kind", "review_blockers", "version_marker", "verified_from", "markdown_path", "manifest_path", "markdown_sha256")},
+            verification=dict({k: v.get(k) for k in ("status", "identity_status", "completeness", "reason", "title_score", "primary_dois", "pages", "title_text_order", "title_critical_tokens", "document_kind", "review_blockers", "version_marker", "verified_from", "markdown_path", "manifest_path", "markdown_sha256")},
                               bibliography={k: b.get(k) for k in ("status", "sources", "title_status", "author_status", "abstract_status", "abstract_score", "matched_authors", "missing_authors")}),
             retraction=dict(retracted=retraction.get("retracted"), updates=(retraction.get("updates") or [])[:5], source=retraction.get("source")),
             version=item.get("archive_version") or check.get("version") or (item.get("ai_verification") or {}).get("document_version") or "",

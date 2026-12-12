@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from urllib.parse import parse_qs, urlparse
 from ablesci.website.download_policy import (FORCE_DEFAULT_POINTS, RULES_VERSION, make_watch, read_progress, highspeed_allowed,
                              download_settings, resolve_highspeed, takeover_reason, backoff_minutes, dynamic_cap_for, longer_minutes)
-from ablesci.flow import deletion
+from ablesci.flow import deletion, task_budget
 from ablesci.website.download_lines import (LINES, SpeedHistory, SwitchWatch, select_line, order_after, eta_seconds, plan_text, fmt_size,
                             fmt_duration, explain_failure, safe_filename, HIGHSPEED)
 from ablesci.flow import settings as app_settings
@@ -82,6 +82,9 @@ class DownloadMixin:
                            legacy=any(p.get("charged") is True for p in history))
             if not may_charge:
                 return dict(highspeed_clicks=clicks + 1, spending_wait=None)
+            attempt["error"] = task_budget.block(data, account_id, key, fee)
+            if attempt["error"]:
+                return dict(spending_wait=dict(kind="task_budget", operation="download", points=fee))
             prefs = data.get("preferences", {})
             if not file_id or type(balance) is not int:
                 attempt["error"] = "无法核实当前积分余额或文件编号。请在科研通核实后重试。"

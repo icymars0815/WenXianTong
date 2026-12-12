@@ -3,7 +3,7 @@ from contextlib import contextmanager
 import re
 import time
 from datetime import datetime
-from ablesci.flow import intake
+from ablesci.flow import intake, task_budget
 from ablesci.website import publish_policy as pp
 from ablesci.website import reference_check
 from ablesci.flow import settings as app_settings
@@ -237,6 +237,9 @@ class PublishMixin:
                 if not ok:
                     raise PreconditionError("未提交：" + why)
             key = app_settings.publish_spend_key(item_id)
+            blocked = task_budget.block(data, account_id, key, reward)
+            if blocked:
+                return dict(spending_wait=dict(kind="task_budget", points=reward), publish_blocked=True, note=blocked)
             floor = app_settings.balance_reserve_block(data, account_id, key, reward, balance=balance)
             if floor:
                 raise PreconditionError("未提交：" + floor)

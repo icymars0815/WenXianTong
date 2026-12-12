@@ -53,7 +53,7 @@ def doc_text(binary):
         return "".join(pieces).replace("\r", "\n").replace("\x07", "\n")
 
 
-def import_file(filename, binary):
+def import_file(filename, binary, *, preserve_rows=False):
     if len(binary) > 10_000_000:
         raise ValueError("文献清单文件限 10 MB；Word 中的图片不会用于识别")
     suffix = Path(filename).suffix.lower()
@@ -66,10 +66,10 @@ def import_file(filename, binary):
         root = ET.fromstring(xml)
         ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
         paragraphs = ["".join(t.text or "" for t in p.iter(ns + "t")) for p in root.iter(ns + "p")]
-        return parse_references("\n".join(paragraphs))
+        return parse_references("\n".join(paragraphs), preserve_rows=preserve_rows)
     if suffix == ".doc":
         try:
-            return parse_references(doc_text(binary))
+            return parse_references(doc_text(binary), preserve_rows=preserve_rows)
         except (OSError, struct.error, KeyError):
             raise ValueError("DOC 无法提取文字；请另存为 DOCX 后导入") from None
     for encoding in (["utf-16"] if binary.startswith((b"\xff\xfe", b"\xfe\xff")) else ["utf-8-sig", "gb18030"]):
@@ -82,13 +82,15 @@ def import_file(filename, binary):
     if suffix != ".csv":
         if suffix not in {".txt", ".tsv", ".ris", ".bib", ".nbib"}:
             raise ValueError("支持 CSV、DOC、DOCX、TXT、TSV、RIS、BibTeX 和 NBIB")
-        return parse_references(text)
+        return parse_references(text, preserve_rows=preserve_rows)
     try: dialect = csv.Sniffer().sniff(text[:10000], delimiters=",;\t")
     except csv.Error: dialect = csv.excel
     rows = list(csv.reader(io.StringIO(text), dialect))
     if not rows: return []
     aliases = {"doi": "doi", "文献doi": "doi", "digitalobjectidentifier": "doi", "title": "title", "articletitle": "title", "标题": "title", "题名": "title", "authors": "authors", "author": "authors", "作者": "authors",
                "year": "year", "年份": "year", "出版年": "year", "publicationyear": "year"}
+    if preserve_rows:
+        aliases.update(journal="journal", 期刊="journal")
     header = [aliases.get(re.sub(r"[\s_-]", "", c).lower()) for c in rows[0]]
     records = []
     for row in rows[1:] if any(header) else rows:
@@ -96,7 +98,9 @@ def import_file(filename, binary):
         if any(header):
             fields = {key: row[i] for i, key in enumerate(header) if key and i < len(row)}
             records.append(make_record(fields.get("title", ""), split_authors(fields.get("authors", "")), fields.get("doi", ""), "CSV", fields.get("year")))
+            if preserve_rows:
+                records[-1].update(raw="\t".join(row)[:2000], journal=fields.get("journal", "")[:500])
         else:
-            records.extend(parse_references("\t".join(row)))
+            records.extend(parse_references("\t".join(row), preserve_rows=preserve_rows))
         if len(records) > 200: raise ValueError("每次最多导入 200 篇")
-    return [r for r in records if r["title"] or r["doi"]]
+    return records if preserve_rows else [r for r in records if r["title"] or r["doi"]]

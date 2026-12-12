@@ -5,7 +5,7 @@ monitor, silent mode) and adds a daily spending cap. Turning it off restores the
 human decision: login/captcha, confirming each batch, rejections and anything above the caps still stop and ask."""
 from datetime import datetime
 
-from ablesci.flow import notifications
+from ablesci.flow import notifications, task_budget
 from ablesci.flow.core import update_account_fields
 from ablesci.website import publish_policy as pp
 from ablesci.papers import zotero_bridge
@@ -224,6 +224,9 @@ def record_spend(store, account_id, amount, when=None):
 
 def reserve_spend(data, account_id, key, amount, when=None, *, reuse=False):
     """Reserve before the external action, inside a Store mutation. Return a reason if it cannot proceed."""
+    blocked = task_budget.block(data, account_id, key, amount)
+    if blocked:
+        return blocked
     account = _account_metrics(data, account_id)
     pending = account.get("spend_pending")
     pending = dict(pending) if isinstance(pending, dict) else {}
@@ -249,6 +252,7 @@ def resolve_spend(data, account_id, key, *, charged, deduct_balance=False):
         return False
     entry = pending.pop(key)
     if charged:
+        task_budget.charge(data, account_id, key, entry)
         _record_spend(data, account_id, entry["point"], entry["day"])
         if deduct_balance:
             _deduct_balance(data, account_id, entry["point"])
@@ -295,6 +299,7 @@ def settle_publish_spend(data, item, account_id, *, deduct_balance):
         return
     entry = _publish_attempt_spend(item)
     if entry is not None:
+        task_budget.charge(data, account_id, publish_spend_key(item["id"]), entry)
         _record_spend(data, account_id, entry["point"], entry["day"])
         if deduct_balance:
             _deduct_balance(data, account_id, entry["point"])

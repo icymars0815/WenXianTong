@@ -825,7 +825,7 @@ def lookup_only(doi, email="", core_api_key="", cache_root=None):
 
 
 def fetch_open_access(doi, dest_path, email="", total_cap=TOTAL_CAP, browser=None, challenge_mode="prompt", profile_dir=None, candidates=None,
-                      core_api_key="", cache_root=None):
+                      core_api_key="", cache_root=None, prefer_published=False):
     """Whole open-access attempt. Returns dict(status downloaded|not_oa|failed|needs_human, oa_status, is_oa, license,
     source, attempts, manual_url, challenge). challenge_mode: prompt (stop, ask the person) | popup (visible window) | skip."""
     browser = browser or browser_download
@@ -836,6 +836,9 @@ def fetch_open_access(doi, dest_path, email="", total_cap=TOTAL_CAP, browser=Non
     else:
         info = find_oa_locations(doi, email, deadline, core_api_key, cache_root)
     info = sanitize_locations(info)
+    if prefer_published:
+        ranking = {"publishedVersion": 0, "acceptedVersion": 1, "submittedVersion": 3}
+        info["candidates"] = sorted(info["candidates"], key=lambda c: ranking.get(c.get("version"), 2))
     got = download_oa(info["candidates"], dest_path, deadline)
     landing_attempts = []
     if not got["ok"] and info["is_oa"] and info["candidates"] is not None and not got.get("challenge_url") and not Path(dest_path).exists():

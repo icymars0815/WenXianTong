@@ -588,7 +588,77 @@ def get_result_row(client, item, status):
     return row
 
 
+def task_options(parser):
+    parser.add_argument("--name", help="project name")
+    parser.add_argument("--output", help="new or empty delivery directory")
+    parser.add_argument("--budget", type=int, help="total point ceiling including paid downloads")
+    parser.add_argument("--max-reward", type=int, help="per-paper bounty ceiling")
+    parser.add_argument("--no-paid-download", action="store_true", help="disable paid high-speed fees for the task")
+    parser.add_argument("--mode", choices=("local", "free", "auto"))
+    parser.add_argument("--version", choices=("published", "any"), dest="paper_version", help="prefer the published version")
+
+
+def cmd_task(client, args):
+    action = getattr(args, "action", "create")
+    body = dict(action=action, task_id=getattr(args, "target", None))
+    if action != "create" and (args.name or args.output or args.mode or args.paper_version or args.no_paid_download):
+        raise ValueError("名称、输出目录、模式、版本与付费通道设置仅在创建任务时生效")
+    if action not in ("create", "budget") and (args.budget is not None or args.max_reward is not None):
+        raise ValueError("请通过 task budget 指定任务及新额度")
+    if action != "budget" and getattr(args, "confirmed", False):
+        raise ValueError("task 仅在变更额度时使用 --confirmed")
+    if action == "create":
+        source = getattr(args, "source", None) or args.target
+        if not source:
+            raise ValueError("请指定文献文件、DOI 或 -")
+        kind, payload = read_source(source, allow_text=True)
+        if kind == "file":
+            name, binary = payload
+            body.update(filename=name, base64=base64.b64encode(binary).decode())
+        else:
+            body.update(text=payload)
+        body.update(name=args.name, output=str(Path(args.output).absolute()) if args.output else None,
+                    mode=args.mode or "auto", version=args.paper_version or "published",
+                    no_paid_download=args.no_paid_download, budget=args.budget, max_reward=args.max_reward)
+    elif action == "budget":
+        body.update(budget=args.budget, max_reward=args.max_reward, confirmed=args.confirmed)
+    elif action == "watch":
+        body.update(action="status")
+    elif action != "list" and not args.target:
+        raise ValueError("请指定任务编号")
+
+    def request():
+        return client.post("/api/mcp/task", body, timeout=600)
+
+    result = ensure_running(client, probe=request)
+    wait_get = getattr(args, "command", "") == "get" and not args.no_wait
+    if (action == "watch" or wait_get) and result.get("ok"):
+        body = dict(action="status", task_id=result["task_id"])
+        timeout = min(max(args.wait, 0), WAIT_MAX_SECONDS) if wait_get else min(max(args.timeout, 0), 21600)
+        deadline = time.monotonic() + timeout
+        last = None
+        while result.get("running") and time.monotonic() < deadline:
+            current = (result["counts"], result["budget"])
+            if current != last and not wait_get:
+                event = dict(event="progress", task_id=body["task_id"], counts=result["counts"], done=result["done"],
+                             total=result["total"], running=result["running"])
+                print(json_text(event) if args.json else str(event), flush=True)
+                last = current
+            time.sleep(min(max(getattr(args, "interval", 3), 2), max(0, deadline - time.monotonic())))
+            result = request()
+        if result.get("update_pending"):
+            body["action"] = "export"
+            result = request()
+        result["event"] = "timeout" if result.get("running") else "finished"
+    if not result.get("ok"):
+        result["error"] = result.get("export_error") or "任务未能完成"
+        return result, BUSINESS
+    return result, NEEDS if result.get("needs_action") else OK
+
+
 def cmd_get(client, args):
+    if any(getattr(args, k, None) is not None for k in ("name", "output", "budget", "max_reward", "mode", "paper_version")) or getattr(args, "no_paid_download", False):
+        return cmd_task(client, args)
     reply = import_source(client, args, start=True)
     batch_id = reply.get("batch_id")
     existing = set(reply.get("existing_item_ids", []))
@@ -697,11 +767,14 @@ def cmd_confirm(client, args):
         batch_id = paper.get("batch_id")
         if not batch_id:
             return dict(ok=False, error="该条目不在任何导入清单中，无法确认"), BUSINESS
-    preview = client.post("/api/mcp/confirm-preview", {"batch_id": batch_id, "item_ids": ids, "rewards": rewards})
-    rows = [dict(id=r["id"], title=clip(r["title"] or r["doi"], 70), reward=r["reward"]) for r in preview["items"]]
+    action = "single" if paper is not None else ("confirm" if args.confirmed else "preview")
+    preview = client.post("/api/mcp/confirm-preview", {"batch_id": batch_id, "item_ids": ids, "rewards": rewards,
+                                                      "cli_action": action, "preview_id": args.preview_id})
+    rows = [dict(r, title=r["title"] or r["doi"]) for r in preview["items"]]
     if not args.confirmed:
         return dict(ok=False, error="预览：共 %d 篇、%d 积分（现有 %s）。告诉用户，同意后加 --confirmed" % (len(rows), preview["estimated_points"], preview.get("points_now")),
-                    batch_id=batch_id, papers=rows, estimated_points=preview["estimated_points"]), BUSINESS
+                    batch_id=batch_id, papers=rows, estimated_points=preview["estimated_points"],
+                    preview_id=preview.get("preview_id"), expires_in=preview.get("expires_in")), BUSINESS
     done = client.post("/api/mcp/confirm", {"batch_id": batch_id, "item_ids": [r["id"] for r in rows],
                                             "rewards": {r["id"]: r["reward"] for r in rows},
                                             "confirm_token": preview["confirm_token"], "confirmed": True})
@@ -710,10 +783,13 @@ def cmd_confirm(client, args):
 
 
 def cmd_inbox(client, args):
-    reply = client.post("/api/mcp/inbox", {"ack": True if args.ack else None, "all": args.all})
+    ack = [int(s) for s in args.ack_seq.split(",")] if args.ack_seq else ("last_page" if args.ack else None)
+    reply = client.post("/api/mcp/inbox", {"ack": ack, "all": args.all, "before": args.before,
+                                          "limit": args.limit, "remember": ack is None})
     rows = [dict(seq=e["seq"], time=e["time"][5:16], kind=e["kind"], message=e["message"], id=e.get("item_id") or e.get("batch_id"))
             for e in reply["entries"]]
-    return dict(ok=True, results=rows, unread=reply["unread"]), OK
+    return dict(ok=True, results=rows, unread=reply["unread"], next_before=reply.get("next_before"),
+                acknowledged=reply.get("acknowledged", 0)), OK
 
 
 def read_title(args):
@@ -898,7 +974,16 @@ def parser():
     s.add_argument("source", help="file, '-' for stdin, or the references / DOIs themselves")
     s.add_argument("--wait", type=int, default=GET_WAIT_DEFAULT, help="seconds to wait for results, max 600 (the rest continues in the background)")
     s.add_argument("--no-wait", action="store_true", help="return the batch id at once; follow it with kytdl watch")
+    task_options(s)
     s.set_defaults(run=cmd_get, allow_text=True)
+    s = sub.add_parser("task", parents=[common], help="create, follow, review and export a persistent literature task")
+    s.add_argument("action", choices=("create", "list", "status", "watch", "review", "resume", "budget", "export"))
+    s.add_argument("target", nargs="?", help="input for create, otherwise task id")
+    task_options(s)
+    s.add_argument("--timeout", type=int, default=3600)
+    s.add_argument("--interval", type=int, default=5)
+    s.add_argument("--confirmed", action="store_true", help="the person agreed to this budget change")
+    s.set_defaults(run=cmd_task)
     s = sub.add_parser("watch", parents=[common], help="event stream: one line per change of a batch or paper until all are final (run in the background)")
     s.add_argument("id", help="batch id (from kytdl get --no-wait) or one paper id")
     s.add_argument("--timeout", type=int, default=3600, help="seconds, max 6 hours (default 1 hour)")
@@ -907,11 +992,16 @@ def parser():
     s = sub.add_parser("confirm", parents=[common], help="preview, or with --confirmed confirm, the 科研通 requests of a batch (or re-request one paper with --reward)")
     s.add_argument("target", help="batch id, or a paper id that stopped on a raised minimum reward")
     s.add_argument("--ids", help="comma list of paper ids (default: the recommended rows)")
+    s.add_argument("--preview-id", help="use exactly the approved preview, required if there are competing previews")
     s.add_argument("--reward", action="append", help="N for all chosen papers, or ID=N; repeatable")
     s.add_argument("--confirmed", action="store_true", help="the user has seen the preview and agreed")
     s.set_defaults(run=cmd_confirm)
     s = sub.add_parser("inbox", parents=[common], help="results not yet told to the user (--ack marks them as told)")
-    s.add_argument("--ack", action="store_true")
+    a = s.add_mutually_exclusive_group()
+    a.add_argument("--ack", action="store_true", help="acknowledge only the last page shown")
+    a.add_argument("--ack-seq", help="comma-separated message numbers already relayed")
+    s.add_argument("--before", type=int, help="fetch messages older than this sequence number")
+    s.add_argument("--limit", type=int, default=100)
     s.add_argument("--all", action="store_true", help="include results already told")
     s.set_defaults(run=cmd_inbox)
     s = sub.add_parser("verify", parents=[common], help="report the DOI and title you read on the downloaded PDF (AI takeover); a pass lets the app adopt")

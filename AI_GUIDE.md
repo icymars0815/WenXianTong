@@ -24,6 +24,28 @@ kytdl get 参考文献.txt --no-wait --json
 - **继续处理剩余项。** 本地未命中的新条目先筛查免费全文，后续求助受书目核实和积分授权限制。`kytdl import 清单.txt --json` 可导入并开始免费筛查，返回的本地命中见 `local_hits`。`kytdl oa <DOI> --json` 查询免费全文线索，`--download` 获取 PDF 时先查本地库。返回 `via=local_library` 时直接取 `path`。
 - **先找文献再获取。** `kytdl search "关键词" --json` 用 OpenAlex，`--source pubmed` 改用 PubMed。可加 `--year-from`、`--year-to` 或 `--open-access`。`in_local_library=true` 表示已有核对通过的副本，路径在 `local_hit.pdf_absolute_path`。`local_status=unavailable` 表示本地索引未能核对。可把返回的 `next_cursor` 传给 `--cursor`，OpenAlex 游标翻页需配置 API Key。等用户选定文献后再用 `get`。
 
+### 按任务保留原清单
+
+整批交付、跨天跟进或需要单独预算时创建任务。按原始书目记录排序，最多 200 条。CSV 可提供 `doi,title,authors,year,journal`，作者之间用分号分隔。纯文本每行一个 DOI，多行引用之间留空行。Word、RIS、BibTeX 和 NBIB 沿用原有解析器。
+
+```text
+kytdl task create 清单.csv --name "综述第一批" --output "D:\文献\综述第一批" --mode free --json
+kytdl task create 清单.txt --budget 100 --max-reward 20 --no-paid-download --json
+kytdl task list --json
+kytdl task status <task_id> --json
+kytdl task watch <task_id> --timeout 300 --json
+kytdl task review <task_id> --json
+kytdl task resume <task_id> --json
+kytdl task export <task_id> --json
+```
+
+- **创建和恢复**　`task create` 返回首份交付结果和永久的 `task_id`。给 `get` 增加名称、路径、额度、模式或版本参数也会创建任务，可加 `--no-wait` 立即返回。原有 `get` 用法不变。换会话先看 `task list` 和 `inbox`，用任务编号恢复跟踪，避免再导入一次。`batch_id` 仅覆盖本次新排队的文献，整批命中时为空。
+- **模式**　`--mode local` 只查本地库，`free` 继续查免费全文，`auto` 默认先查免费再按已有授权处理求助。默认 `--version published` 优先尝试标有正式出版版本的免费候选，允许其他版本作为后备。`any` 沿用来源排序。版本未知时如实说明。复用其他任务的条目时只跟踪进展，不改变原授权、扣费归属或获取模式。
+- **进度**　`total` 和 `done` 按输入行计数，`pdf_count` 按文件摘要去重。`duplicate_of` 指向原行。`task watch` 逐行输出进度和最后的任务状态。跟踪结束后仍有可能需要人工决定，检查 `missing` 和 `needs_action`。`task review` 集中列出需处理的非重复行，按 `id` 使用下文的单篇核对命令。标题冲突或无法识别的行由 AI 核对原引文，禁止推测 DOI。
+- **重试**　部分临时网络错误在一分钟后自动重试一次，限流和人工验证不走这次自动重试。免费查询失败暂停自动求助。确认适合重查时用 `task resume` 重试本任务未取得且未确认求助的免费来源。不会重发已提交或结果不确定的求助。下载已有应助失败时按单篇 `retry` 流程处理。
+- **预算**　`--budget` 为任务全周期总积分上限，包含悬赏和付费高速下载。`--max-reward` 限制单篇悬赏，`--no-paid-download` 禁用付费高速通道。几个参数只收紧已有权限。检查 `budget.spent`、`pending`、`confirmed_unpublished` 和 `remaining`。待核实费用跨日仍占额度，已确认未发布金额另列。用户明确同意调整上限后才可执行 `kytdl task budget <task_id> --budget 120 --max-reward 20 --confirmed --json`。调整后重新查看待处理行，原有逐篇授权、每日限额和保留积分继续有效。
+- **交付**　指定新的本机空目录，或使用默认的 `data/deliveries/<task_id>`。后台会随进度补齐 PDF 和报告。`status` 重新核对来源，`update_pending` 为真时执行 `task export` 刷新目录。交付前确认 `export_error` 为空，读取 `manifest.json`、`下载报告.md`、两份 Excel 和 `文献PDF`。原件及已手动修改的交付文件均保留。若文件冲突，先向用户说明。`references.bib` 和 `references.ris` 收录可解析的非冲突书目，含尚未获取全文的文献。核对版本、撤稿标记、文件可读性与身份匹配，逐页渲染和首尾页检查无法证明原文没有缺页。
+
 ## 3. 跟踪与交付
 
 ```text
@@ -47,7 +69,7 @@ kytdl inbox --json
 
 `kytdl status --json` 的 `publish_gate` 显示发布是否被待处理应助暂停。一个账户可以有多条尚未收到应助的求助。收到应助后，须处理完该账户所有已收到的应助才能继续发布，积分余额不影响这项规则。
 
-每次恢复工作先读 `inbox`。把其中的结果告诉用户后执行 `kytdl inbox --ack --json`。收件箱和 `watch` 都需要 AI 主动读取。已关闭的 AI 对话不会被后台服务唤醒。
+每次恢复工作先读 `inbox`。每次最多显示 100 条。`next_before` 有值时可用 `kytdl inbox --before <next_before> --limit 100 --json` 继续翻页。把本页结果告诉用户后执行 `kytdl inbox --ack --json`，只确认本次服务运行期间最近一次展示且内容未变的那页。多窗口或仅转告部分消息时用 `kytdl inbox --ack-seq 12,13 --json` 指定确切序号。收件箱和 `watch` 都需要 AI 主动读取。已关闭的 AI 对话不会被后台服务唤醒。
 
 `kytdl result <id> --json` 的 `highspeed_payment.status=uncertain` 表示高速扣费待核实。成功保存 PDF 后可以正常交付文件，并告知用户该笔费用仍待核实。若下载失败，可在积分限额内重试，或由用户在科研通核对积分明细并手动下载。
 
@@ -73,6 +95,8 @@ kytdl check <DOI> --title-file 原始标题.txt --json
 `mismatch` 表示证据冲突，先核对和纠正原始引用。`not_found` 表示本次未命中，`unavailable` 表示接口故障或结果不可用，`unsupported` 表示自动门槛暂不覆盖。需要时查看出版社、期刊或目录记录。书籍及章节可用 Crossref 核实。无 DOI 的书籍先查出版社或目录，再由用户决定如何求助。`reference_review` 或 `unverified_reference` 表示求助仍受阻。核实恢复、原金额仍获授权时，可按 `confirm <id> --reward N --confirmed` 重新排队，由服务再次校验。
 
 ### 申请积分授权
+
+批次确认先运行预览，将返回的逐篇清单和积分展示给用户。获同意后用相同参数加 `--preview-id <preview_id> --confirmed`。预览在当前服务中 5 分钟有效，仅可使用一次。近期存在不同预览时必须指定编号。服务重启、账户切换、条目变化或金额变化时停止确认，重新预览并征得同意。
 
 `kytdl ai status --json` 中，`spent_today` 是本机已记账的当日积分，`pending_today` 是当日已预留、仍待核实的积分。两者都占用当日额度。向用户说明花费时分别报告两项。
 

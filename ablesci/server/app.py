@@ -155,7 +155,7 @@ def make_server(port=8769, data_root=None, startup_dir=None, start_monitor=True,
                 snapshot["items"] = [dict(i, workflow=workflow_state(i), stage=stage_of(i), deletion=deletion.view(i),
                                           acquisition=acquisition_state(i, publish_gate)) for i in active_items]
                 snapshot.pop("account_metrics", None)
-                for internal in ("monitor", "notifications", "publish_times"):
+                for internal in ("monitor", "notifications", "publish_times", "tasks"):
                     snapshot.pop(internal, None)
                 prefs = snapshot.setdefault("preferences", {})
                 core_configured = bool(prefs.pop("core_api_key", ""))   # the key itself never leaves the server

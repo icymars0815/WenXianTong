@@ -3,10 +3,10 @@ The scheduler only enqueues steps that need no user decision, one at a time, thr
 import threading
 import time
 from ablesci.system import applog
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from ablesci.papers import local_library, oa_fetch
-from ablesci.flow import settings as app_settings
+from ablesci.flow import settings as app_settings, task_budget
 from ablesci.papers import zotero_bridge
 from ablesci.flow.core import doi_value, now as clock, review_blockers
 from ablesci.papers.metadata import verify_with_metadata, fetch_metadata
@@ -487,6 +487,7 @@ class Pipeline:
         self.oa_thread = None
         self._oa_lock = threading.Lock()
         self.library_thread = None
+        self.delivery_thread = None
         self._library_retry = {}
         self.stopped = threading.Event()
         self.woken = threading.Event()
@@ -563,6 +564,18 @@ class Pipeline:
                 self.library_step()
             except Exception as exc:
                 applog.record(self.store, "library", "step", exc)
+            self.delivery_step()
+
+    def delivery_step(self):
+        from ablesci.flow import tasks
+        if self.delivery_thread and self.delivery_thread.is_alive():
+            return
+        with self.store.lock:
+            if not self.store.data.get("tasks"):
+                return
+        self.delivery_thread = threading.Thread(target=tasks.background, daemon=True,
+                                                args=(self.store, self.accounts.active_id, getattr(self, "notifier", None)))
+        self.delivery_thread.start()
 
     def library_step(self):
         """Archive newly verified acquisitions outside the site scheduler."""
@@ -706,7 +719,7 @@ class Pipeline:
         resumed = []
         for item in items:
             wait = item.get("spending_wait") or {}
-            if (wait.get("operation") != "download" or item.get("request_confirmed") is not True
+            if (wait.get("kind") == "task_budget" or wait.get("operation") != "download" or item.get("request_confirmed") is not True
                     or item.get("source") != "website" or not item.get("owned") or item.get("pdf")
                     or item.get("website_status") not in FULFILLED or item.get("status") != "attention"
                     or any((item.get(k) or {}).get("status") in ("attempted", "uncertain") for k in ("publish_action", "adopt_action", "reject_action"))
@@ -786,9 +799,21 @@ class Pipeline:
             wanted = [iid for iid in batch.get("item_ids", []) if iid in by_id and intake.classify(by_id[iid])["checked"]
                       and not by_id[iid].get("recovery_of") and doi_value(by_id[iid].get("doi") or "") not in elsewhere]
             rewards = {iid: by_id[iid].get("request_reward") or default for iid in wanted}
-            cheap = [iid for iid in wanted if rewards[iid] <= limit]
-            ask = [iid for iid in wanted if iid not in cheap]
+            cheap = []
+            selected = {}
             problem = ""
+            for iid in wanted:
+                if rewards[iid] <= limit:
+                    owner = by_id[iid].get("task_id")
+                    if owner:
+                        subtotal = selected.get(owner, 0)
+                        blocked = task_budget.block(snap, active, "publish:" + iid, rewards[iid], subtotal, confirming=True)
+                        if blocked:
+                            problem = blocked
+                            continue
+                        selected[owner] = subtotal + rewards[iid]
+                    cheap.append(iid)
+            ask = [iid for iid in wanted if iid not in cheap]
             if cheap:
                 try:
                     intake.confirm(self.store, batch["id"], cheap, {iid: rewards[iid] for iid in cheap}, points, session, active)
@@ -915,7 +940,7 @@ class Pipeline:
             # Leave a terminal OA result rather than repeatedly rescheduling a crashing worker.
             try:
                 item = self.store.get(item_id) or {}
-                if not item.get("oa_check") and not item.get("pdf"):
+                if (not item.get("oa_check") or item["oa_check"].get("retry_at")) and not item.get("pdf"):
                     self.store.update(item_id, oa_check=dict(status="failed", attempts=[], time=clock()),
                                       note="免费全文筛选发生异常，可重试或选择科研通求助。")
             except Exception as recovery_exc:
@@ -954,13 +979,16 @@ class Pipeline:
                 res = oa_fetch.lookup_only(item["doi"], email, core_api_key=core_key, cache_root=store.root)
             else:
                 extra = {}
+                if item.get("task_version") == "published":
+                    extra["prefer_published"] = True
                 if only_url:
                     chosen = [l for l in old.get("links") or [] if l.get("url") == only_url]
                     if not chosen:
                         raise ValueError("该链接不在已找到的免费全文来源中")
                     extra["candidates"] = chosen
                 res = oa_fetch.fetch_open_access(item["doi"], dest, email, challenge_mode=app_settings.oa_challenge_mode(prefs, self.accounts.active_id),
-                                                 profile_dir=profile, core_api_key=core_key, cache_root=store.root, **extra)
+                                                 profile_dir=profile, core_api_key=core_key,
+                                                 cache_root=None if old.get("retry_at") or item.get("oa_fresh_lookup") else store.root, **extra)
         except Exception as exc:
             applog.record(self.store, "oa", "human_fetch" if human else "fetch", exc, item_id=item_id)
             res = dict(old, status="needs_human" if human else "failed", attempts=old.get("attempts") or [])
@@ -971,8 +999,26 @@ class Pipeline:
         title = (item.get("title") or item.get("doi") or "")[:40]
         if res["status"] != "downloaded":
             fields = dict(oa_check=check)
+            if item.get("task_id") and res["status"] == "failed":
+                codes = {str(a.get("status")) for a in check["attempts"]}
+                transient = bool(codes & {"500", "502", "503", "504", "time cap", "TimeoutError", "URLError",
+                                          "ConnectionError", "request deadline exceeded"})
+                if (transient and not old.get("retry_at") and not human and not lookup_only and not only_url
+                        and not (codes & {"429", "skipped (429)", "403", "target exists", "write error"})
+                        and not any(a.get("challenge") for a in check["attempts"])):
+                    check["retry_at"] = (datetime.now().astimezone() + timedelta(minutes=1)).isoformat(timespec="seconds")
+                    note = "免费来源暂时不可用，将在一分钟后重试一次"
+                else:
+                    note = "免费来源查询失败，可稍后重试，已暂停自动求助"
+                store.update(item_id, oa_check=check, note=note, oa_fresh_lookup=False)
+                store.event(note + "：" + title, item_id=item_id, kind="oa")
+                return
             snapshot = store.snapshot()
             mine = [i for i in snapshot["items"] if i.get("account_id", "default") == self.accounts.active_id]
+            if item.get("task_mode") == "free" and res["status"] in ("not_oa", "failed"):
+                store.update(item_id, oa_check=check, note="未取得免费全文，任务已禁止付费求助")
+                store.event("未取得免费全文，已停在免费模式：" + title, item_id=item_id, kind="oa")
+                return
             if res["status"] in ("not_oa", "failed") and not has_session(snapshot.get("account_metrics", {}).get(self.accounts.active_id, {}), mine, self.accounts.has_cookie_file()):
                 fields["note"] = NO_SESSION_NOTE if res["status"] == "not_oa" else "免费全文下载未成功。登录科研通后可求助"
             store.update(item_id, **fields)

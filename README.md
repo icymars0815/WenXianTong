@@ -26,6 +26,22 @@ kytdl get 清单.txt --no-wait --json
 
 一批中只有部分命中时，`--no-wait` 会立即给出可交付的本地路径和其余任务的批次号。用返回的批次号运行 `kytdl watch <批次号> --json` 跟踪进展；稍后可用 `kytdl inbox` 查看后台通知。想按主题发现新文献时，运行 `kytdl search "关键词"` 搜索 OpenAlex，或加 `--source pubmed` 搜索 PubMed。在线检索结果会标出本地库存。
 
+## 按课题交付一份清单
+
+想把一次检索的文献、缺件和积分记录留在同一处，可以创建任务。下面的例子只查本地库和免费来源。
+
+```bat
+kytdl task create 清单.csv --name "综述第一批" --mode free --output "D:\文献\综述第一批" --json
+kytdl task list --json
+kytdl task status <任务编号> --json
+kytdl task review <任务编号> --json
+kytdl task export <任务编号> --json
+```
+
+即使整批命中本地库也会返回 `task_id`。按输入顺序查看 `文献清单.xlsx`，未取得的记录另列在 `尚未获取的文献.xlsx`。同一份 PDF 在任务的 `文献PDF` 目录只复制一次。交付目录还包括下载报告、BibTeX、RIS 和机器可读清单。后续取得文件时后台会更新交付目录，已手动修改的文件会保留并提示冲突。请指定新目录或空目录，省略 `--output` 时使用 `data/deliveries/<任务编号>/`。
+
+只查本地用 `--mode local`。默认的 `--mode auto` 先查本地和免费来源，再按已有授权处理科研通求助。可用 `--budget 100 --max-reward 20 --no-paid-download` 限定本任务总额、单篇悬赏和付费高速下载。设置额度不会开启 AI 接管。跨任务复用的条目继续按原任务的授权和预算办理。[详细操作与核验方法](AI_GUIDE.md)
+
 ## 查自己的文献库
 
 ```bat
