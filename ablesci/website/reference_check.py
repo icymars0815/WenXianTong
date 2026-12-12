@@ -31,6 +31,7 @@ def crossref(doi, get=None):
         raw = (get or metadata.get_json)("https://api.crossref.org/works/" + quote(doi, safe="/"))
     except HTTPError as exc:
         if exc.code == 404:
+            exc.close()
             return None
         raise
     m = raw.get("message") or {}

@@ -224,7 +224,7 @@ class PipelineZoteroTests(unittest.TestCase):
         self.assertEqual([PDF], FakeZotero.fetched)                       # fetched through the single-use loopback URL
         sent = FakeZotero.saved[0]["items"][0]
         self.assertEqual(("sent", "url"), (self.store.get(item_id)["zotero"]["status"], self.store.get(item_id)["zotero"]["mode"]))
-        with self.assertRaises(Exception):
+        with hp.assert_http_error(self, 404):
             urlopen(sent["attachments"][0]["url"], timeout=5)               # the link is spent
         self.assertIsNone(self.run_step())                                 # never saved twice
         self.assertEqual(1, len(FakeZotero.saved))

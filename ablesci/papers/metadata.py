@@ -6,6 +6,7 @@ import re
 import threading
 import time
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import quote, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -30,8 +31,13 @@ def get_json(url):
     email = re.sub(r"[^\w.@+\-]", "", getattr(_ctx, "email", "") or "")
     agent = "KYTDL/1.0 (mailto:%s)" % email if email else "AbleSciLocalDesk/0.1"
     request = Request(url, headers={"Accept": "application/json", "User-Agent": agent})
-    with build_opener(MetadataRedirects()).open(request, timeout=8) as response:
-        data = response.read(2_000_001)
+    try:
+        with build_opener(MetadataRedirects()).open(request, timeout=8) as response:
+            data = response.read(2_000_001)
+    except HTTPError as exc:
+        # Lookup callers use the status code only. Release the response even if they retry.
+        exc.close()
+        raise
     if len(data) > 2_000_000:
         raise ValueError("metadata response too large")
     return json.loads(data)

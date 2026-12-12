@@ -7,7 +7,6 @@ import threading
 import unittest
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
-from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import pymupdf
@@ -551,9 +550,8 @@ class ApiHandoverTests(unittest.TestCase):
         return json.load(urlopen(request))
 
     def bad(self, route, body):
-        with self.assertRaises(HTTPError) as caught:
+        with hp.assert_http_error(self, 400):
             self.post(route, body)
-        self.assertEqual(400, caught.exception.code)
 
     def state(self):
         return json.load(urlopen(self.base + "/api/state"))

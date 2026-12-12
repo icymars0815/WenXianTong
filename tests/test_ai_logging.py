@@ -7,7 +7,6 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
-from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from ablesci.server import app_info
@@ -15,6 +14,7 @@ from ablesci.system import applog
 from ablesci.papers.ai_service import AIService, PRESETS, validate_base_url
 from ablesci.server.app import make_server
 from ablesci.website.credential_vault import AIKeyVault
+from tests.helpers import assert_http_error
 
 KEY = "fictional-test-key-ABCD1234"
 
@@ -235,9 +235,8 @@ class ServerTests(unittest.TestCase):
 
     def test_ai_actions_refused_when_off(self):
         for route, body in (("ai/organize", {"segments": ["x"], "consent": True}), ("ai/recognize", {"id": "none", "pages": [0], "consent": True})):
-            with self.assertRaises(HTTPError) as caught:
+            with assert_http_error(self, 400):
                 self.post(route, body)
-            self.assertEqual(400, caught.exception.code)
 
     def test_parse_returns_unparsed_and_import_ai_records_validated(self):
         parsed = self.post("parse", {"text": "10.1234/abc.def\n\nJust some words without anything useful here"})
@@ -258,9 +257,9 @@ class ServerTests(unittest.TestCase):
         for leaked in ("me@example.com", "Zed", "ABCDEFGH12345", "hunter22", "someone@example.org", self.temp.name):
             self.assertNotIn(leaked, report["text"])
         self.assertIn("## 环境", report["text"])
-        with self.assertRaises(HTTPError):
+        with assert_http_error(self):
             self.post("report/analyze", {"report_id": "wrong", "consent": True})
-        with self.assertRaises(HTTPError):   # AI is off
+        with assert_http_error(self):   # AI is off
             self.post("report/analyze", {"report_id": report["report_id"], "consent": True})
 
     def test_mcp_error_report_has_real_markdown(self):
@@ -275,7 +274,7 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(about["disclaimer_pending"])
         self.post("preferences", {"disclaimer_ack": True})
         self.assertFalse(self.state()["about"]["disclaimer_pending"])
-        with self.assertRaises(HTTPError):
+        with assert_http_error(self):
             self.post("preferences", {"disclaimer_ack": False})
 
     def test_existing_install_not_forced(self):
@@ -292,7 +291,7 @@ class ServerTests(unittest.TestCase):
     def test_github_button_disabled_without_repo_url(self):
         with patch.object(app_info, "REPO_URL", ""):
             self.assertFalse(self.state()["about"]["issue_enabled"])
-            with self.assertRaises(HTTPError):
+            with assert_http_error(self):
                 self.post("report/issue")
         self.assertIsNone(applog.issue_url("", "t", "b"))
         self.assertIsNone(applog.issue_url("https://evil.test/x/y", "t", "b"))

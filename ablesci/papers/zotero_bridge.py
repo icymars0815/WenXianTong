@@ -45,7 +45,8 @@ def _call(path, body=None, timeout=6, raw=None, headers=None):
         with urlopen(Request(ZOTERO + path, data=data, headers=headers, method="POST" if data is not None else "GET"), timeout=timeout) as reply:
             return reply.status, dict(reply.headers), reply.read(4_000_000)
     except HTTPError as exc:
-        return exc.code, dict(exc.headers or {}), exc.read(2000) if exc.fp else b""
+        with exc:
+            return exc.code, dict(exc.headers or {}), exc.read(2000) if exc.fp else b""
     except (URLError, OSError, TimeoutError) as exc:
         raise ZoteroUnavailable("Zotero 未运行") from exc
 

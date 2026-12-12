@@ -10,6 +10,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
 
 
 from ablesci.flow import intake
@@ -25,6 +26,16 @@ NOW = datetime(2026, 10, 19, 12, 0, tzinfo=timezone.utc)
 URL = BASE + "/assist/detail?id=ABC123"
 FILE = BASE + "/assist/download?id=FILE1"
 AUTO = dict(pipeline_auto_publish=True, pipeline_auto_adopt=True, pipeline_rules_version=PIPELINE_RULES_VERSION)
+
+
+@contextlib.contextmanager
+def assert_http_error(case, status=None):
+    """Assert a failed local request and release its response just like a successful one."""
+    with case.assertRaises(HTTPError) as caught:
+        yield
+    with caught.exception as response:
+        if status is not None:
+            case.assertEqual(status, response.code)
 
 
 def item(name="a", **fields):

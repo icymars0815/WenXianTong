@@ -4,7 +4,6 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from unittest.mock import patch
 
@@ -13,6 +12,7 @@ import pymupdf
 from ablesci.server.app import make_server
 from ablesci.flow.core import Store, seed_demo, verify_pdf, site_url, checkin_result
 from ablesci.website.download_policy import RULES_VERSION
+from tests.helpers import assert_http_error
 
 
 class VerificationTests(unittest.TestCase):
@@ -119,34 +119,29 @@ class LocalApiTests(unittest.TestCase):
         return urlopen(request)
 
     def test_forbids_cross_site_requests(self):
-        with self.assertRaises(HTTPError) as caught:
+        with assert_http_error(self, 403):
             self.post("demo", origin="https://evil.test")
-        self.assertEqual(403, caught.exception.code)
 
     def test_forbids_bad_token(self):
-        with self.assertRaises(HTTPError) as caught:
+        with assert_http_error(self, 403):
             self.post("demo", token="wrong")
-        self.assertEqual(403, caught.exception.code)
 
     def test_paid_fallback_requires_consent_and_persists_switch(self):
         self.assertFalse(self.server.store.snapshot().get("preferences", {}).get("allow_paid_fallback"))
-        with self.assertRaises(HTTPError) as caught:
+        with assert_http_error(self, 400):
             self.post("preferences", {"allow_paid_fallback": True})
-        self.assertEqual(400, caught.exception.code)
         self.post("preferences", {"allow_paid_fallback": True, "rules_version": RULES_VERSION}).close()
         self.assertTrue(Store(self.temp.name).snapshot()["preferences"]["allow_paid_fallback"])
         self.post("preferences", {"allow_paid_fallback": False}).close()
         self.assertFalse(Store(self.temp.name).snapshot()["preferences"]["allow_paid_fallback"])
 
     def test_paid_fallback_rejects_non_boolean(self):
-        with self.assertRaises(HTTPError) as caught:
+        with assert_http_error(self, 400):
             self.post("preferences", {"allow_paid_fallback": "false"})
-        self.assertEqual(400, caught.exception.code)
 
     def test_auto_rejection_requires_rule_confirmation(self):
-        with self.assertRaises(HTTPError) as caught:
+        with assert_http_error(self, 400):
             self.post("preferences", {"rejection_mode": "auto"})
-        self.assertEqual(400, caught.exception.code)
         self.post("preferences", {"rejection_mode": "auto", "rejection_rules_version": RULES_VERSION}).close()
         self.assertEqual("auto", self.server.store.snapshot()["preferences"]["rejection_mode"])
         self.post("preferences", {"rejection_mode": "manual"}).close()
@@ -155,9 +150,8 @@ class LocalApiTests(unittest.TestCase):
         self.post("import", {"text": "A local paper"}).close()
         item = self.server.store.snapshot()["items"][0]
         with patch.object(self.server.agent, "enqueue") as enqueue:
-            with self.assertRaises(HTTPError) as caught:
+            with assert_http_error(self, 400):
                 self.post("browser", {"action": "reject", "id": item["id"], "confirmed": True, "reason": "Wrong paper"})
-            self.assertEqual(400, caught.exception.code)
             enqueue.assert_not_called()
 
     def test_account_queue_and_mcp_permissions_do_not_leak_across_accounts(self):
@@ -168,7 +162,7 @@ class LocalApiTests(unittest.TestCase):
         state = json.load(urlopen(self.base + "/api/state"))
         self.assertEqual([], state["items"])
         self.assertFalse(state["preferences"]["mcp_website_actions"])
-        with self.assertRaises(HTTPError):
+        with assert_http_error(self):
             self.post("browser", {"action": "signin", "mcp_call": True})
         self.post("import", {"text": "10.1234/shared\tSecond-account fixture"}).close()
         self.assertEqual(2, len(self.server.store.snapshot()["items"]))
@@ -185,9 +179,8 @@ class LocalApiTests(unittest.TestCase):
         self.assertIn("identity_match", urlopen(self.base + "/api/export").read().decode("utf-8-sig"))
 
     def test_reject_action_is_unavailable(self):
-        with self.assertRaises(HTTPError) as caught:
+        with assert_http_error(self, 400):
             self.post("browser", {"action": "reject", "id": "anything"})
-        self.assertEqual(400, caught.exception.code)
 
     def test_import_dedup(self):
         self.post("import", {"text": "10.0000/demo\tA test title\n10.0000/demo\tA test title"}).close()
@@ -196,7 +189,7 @@ class LocalApiTests(unittest.TestCase):
     def test_invalid_upload(self):
         self.post("import", {"text": "A test title"}).close()
         item = json.load(urlopen(self.base + "/api/state"))["items"][0]
-        with self.assertRaises(HTTPError):
+        with assert_http_error(self):
             self.post("upload", {"id": item["id"], "base64": base64.b64encode(b"not a PDF").decode()})
         self.assertFalse(self.server.store.get(item["id"]).get("pdf"))
 
@@ -204,9 +197,8 @@ class LocalApiTests(unittest.TestCase):
         self.post("import", {"text": "Fictional corrupt file fixture"}).close()
         item = self.server.store.snapshot()["items"][0]
         self.post("upload", {"id": item["id"], "base64": base64.b64encode(b"%PDF-not-complete").decode()}).close()
-        with self.assertRaises(HTTPError) as caught:
+        with assert_http_error(self, 400):
             urlopen(self.base + "/pdf-preview/" + item["id"] + "?page=0")
-        self.assertEqual(400, caught.exception.code)
 
     def test_credentials_not_persisted_or_returned(self):
         with patch.object(self.server.agent, "enqueue") as enqueue:
@@ -216,9 +208,8 @@ class LocalApiTests(unittest.TestCase):
         self.assertNotIn("demo@example.invalid", urlopen(self.base + "/api/state").read().decode())
 
     def test_incomplete_credentials_rejected(self):
-        with self.assertRaises(HTTPError) as caught:
+        with assert_http_error(self, 400):
             self.post("browser", {"action": "login", "email": "demo@example.invalid"})
-        self.assertEqual(400, caught.exception.code)
 
     def test_saved_credentials_are_encrypted_and_can_be_reused(self):
         with patch.object(self.server.agent, "enqueue") as enqueue:
@@ -251,7 +242,7 @@ class LocalApiTests(unittest.TestCase):
         payload = {"id": item["id"], "base64": base64.b64encode(binary).decode()}
         self.post("upload", payload).close()
         self.assertEqual("review", self.server.store.get(item["id"])["verification"]["status"])
-        with self.assertRaises(HTTPError):
+        with assert_http_error(self):
             self.post("upload", payload)
         self.assertEqual(binary, urlopen(self.base + "/pdf/" + item["id"]).read())
 

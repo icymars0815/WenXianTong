@@ -344,7 +344,8 @@ class ApiTests(unittest.TestCase):
         try:
             return json.load(urlopen(request))
         except HTTPError as exc:
-            self.assertEqual(expect, exc.code, exc.read())
+            with exc:
+                self.assertEqual(expect, exc.code, exc.read())
 
     def state(self):
         return json.load(urlopen(self.base + "/api/state"))

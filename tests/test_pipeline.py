@@ -6,7 +6,6 @@ import threading
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from unittest.mock import MagicMock, patch
 
@@ -15,7 +14,7 @@ from ablesci.server.app import make_server
 from ablesci.flow.core import Store
 from ablesci.flow.pipeline import (PIPELINE_RULES_VERSION, Pipeline, acquisition_state, gate, next_step, stage_of, DONE, WAITING, FULFILLED)
 from ablesci.website.rejection_policy import REJECTION_RULES_VERSION
-from tests.helpers import AUTO, AgentHarness, FILE, MATCH, NOW, URL, deciding, fulfilled, item, queued, waiting
+from tests.helpers import assert_http_error, AUTO, AgentHarness, FILE, MATCH, NOW, URL, deciding, fulfilled, item, queued, waiting
 
 
 
@@ -511,9 +510,8 @@ class PipelineApiTests(unittest.TestCase):
         return json.load(urlopen(self.base + "/api/state"))
 
     def bad(self, route, payload):
-        with self.assertRaises(HTTPError) as caught:
+        with assert_http_error(self, 400):
             self.post(route, payload)
-        self.assertEqual(400, caught.exception.code)
 
     def test_state_has_stage_and_pipeline_shape(self):
         self.post("import", {"text": "10.1234/shape\tA local paper"})

@@ -652,9 +652,8 @@ class CoreKeyApiTests(unittest.TestCase):
         self.assertFalse(json.loads(self.state_text())["pipeline"]["core_key_configured"])
 
     def test_bad_core_key_rejected(self):
-        from urllib.error import HTTPError
         for bad in ("has space", 5, "x" * 300):
-            with self.assertRaises(HTTPError):
+            with hp.assert_http_error(self):
                 self.post("pipeline", {"core_api_key": bad})
 
     def test_clear_oa_cache_endpoint(self):
@@ -679,8 +678,7 @@ class CoreKeyApiTests(unittest.TestCase):
         outside.write_bytes(b"%PDF-1.4")
         self.addCleanup(outside.unlink)
         bad = store.add("Q", "10.1234/q", "website", account_id="default", pdf="..\\outside.pdf")
-        from urllib.error import HTTPError
-        with self.assertRaises(HTTPError):
+        with hp.assert_http_error(self):
             self.post("open", {"id": bad, "target": "pdf"})
         self.assertEqual(2, len(opened))
 

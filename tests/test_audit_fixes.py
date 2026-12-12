@@ -1,5 +1,6 @@
 """Regression tests for the 2026-10-20 audit fixes (H1-H6, M2-M15, L3, L6). Fake pages and servers only; nothing here
 contacts ablesci.com."""
+import io
 import json
 import os
 import tempfile
@@ -15,7 +16,8 @@ from urllib.request import Request, urlopen
 from ablesci.system import applog
 from ablesci.flow import core
 from ablesci.flow import intake
-from ablesci.papers import oa_fetch
+from ablesci.papers import ai_service, metadata, oa_fetch, zotero_bridge
+from ablesci.website import reference_check
 from ablesci.website import publish_policy as pp
 from ablesci.website.accounts import Accounts
 from ablesci.papers.ai_service import AIService
@@ -37,6 +39,42 @@ def wait_until(check, seconds=5):
             return True
         time.sleep(0.02)
     return check()
+
+
+class HttpResponseTests(unittest.TestCase):
+    def test_status_only_lookups_release_the_response(self):
+        url = "https://api.crossref.org/works/10.1234/fictional"
+        error = HTTPError(url, 404, "not found", {}, io.BytesIO())
+        with patch.object(metadata, "build_opener") as opener:
+            opener.return_value.open.side_effect = error
+            with self.assertRaises(HTTPError) as caught:
+                metadata.get_json(url)
+        self.assertEqual(404, caught.exception.code)
+        self.assertTrue(error.closed)
+        error = HTTPError(url, 404, "not found", {}, io.BytesIO())
+        self.assertIsNone(reference_check.crossref("10.1234/fictional", get=MagicMock(side_effect=error)))
+        self.assertTrue(error.closed)
+        error = HTTPError(url, 429, "busy", {}, io.BytesIO())
+        with patch.object(ai_service, "build_opener") as opener:
+            opener.return_value.open.side_effect = error
+            with self.assertRaisesRegex(ValueError, "429"):
+                AIService()._send(Request(url), 1)
+        self.assertTrue(error.closed)
+
+    def test_error_body_reads_are_bounded_and_responses_are_closed(self):
+        url = "https://fictional.example/paper.pdf"
+        error = HTTPError(url, 429, "busy", {"Retry-After": "10"}, io.BytesIO(b"busy"))
+        with patch.object(oa_fetch, "build_opener") as opener:
+            opener.return_value.open.side_effect = error
+            with self.assertRaises(oa_fetch.OAError) as caught:
+                oa_fetch._request(url)
+        self.assertEqual((429, 10), (caught.exception.status, caught.exception.retry_after))
+        self.assertTrue(error.closed)
+        error = HTTPError(url, 500, "error", {}, io.BytesIO(b"x" * 3000))
+        with patch.object(zotero_bridge, "urlopen", side_effect=error):
+            status, _, body = zotero_bridge._call("/fixture")
+        self.assertEqual((500, 2000), (status, len(body)))
+        self.assertTrue(error.closed)
 
 
 class AgentCase(unittest.TestCase):
@@ -257,9 +295,8 @@ class ApiCase(unittest.TestCase):
         return json.load(urlopen(request))
 
     def bad(self, route, body, code=400):
-        with self.assertRaises(HTTPError) as caught:
+        with hp.assert_http_error(self, code):
             self.post(route, body)
-        self.assertEqual(code, caught.exception.code)
 
     def state(self):
         return json.load(urlopen(self.base + "/api/state"))

@@ -156,11 +156,13 @@ def _request(url, accept="*/*", max_bytes=MAX_BYTES, timeout=TIMEOUT):
             status = response.status
     except HTTPError as exc:
         try:
-            head = exc.read(65536).decode("latin-1")
+            with exc:
+                head = exc.read(65536).decode("latin-1")
         except Exception:
             head = ""
-        error = OAError("HTTP %d" % exc.code, exc.code, challenge_in(head, exc.code) or exc.headers.get("cf-mitigated") == "challenge")
-        error.retry_after = _retry_after(exc.headers.get("Retry-After"))
+        headers = exc.headers or {}
+        error = OAError("HTTP %d" % exc.code, exc.code, challenge_in(head, exc.code) or headers.get("cf-mitigated") == "challenge")
+        error.retry_after = _retry_after(headers.get("Retry-After"))
         raise error
     except OAError:
         raise

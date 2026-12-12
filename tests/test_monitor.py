@@ -5,7 +5,6 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
-from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from ablesci.system import autostart as autostart_module
@@ -20,7 +19,7 @@ from ablesci.flow.monitor import Monitor, choose_interval, validate_monitor
 from ablesci.flow.notifications import Notifier
 from ablesci.flow.pipeline import FULFILLED, Pipeline, WAITING
 from ablesci.flow.ratelimit import PublishLimiter, RateLimiter, limit_settings, validate_limits
-from tests.helpers import Clock, FakeAccounts, MonitorAgent as FakeAgent, T
+from tests.helpers import assert_http_error, Clock, FakeAccounts, MonitorAgent as FakeAgent, T
 
 
 
@@ -591,9 +590,8 @@ class ApiTests(unittest.TestCase):
         return json.load(urlopen(request))
 
     def bad(self, route, payload):
-        with self.assertRaises(HTTPError) as caught:
+        with assert_http_error(self, 400):
             self.post(route, payload)
-        self.assertEqual(400, caught.exception.code)
 
     def state(self):
         return json.load(urlopen(self.base + "/api/state"))

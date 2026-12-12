@@ -407,7 +407,8 @@ class Api(unittest.TestCase):
             with urlopen(req) as r:
                 return r.status, json.loads(r.read())
         except HTTPError as e:
-            return e.code, json.loads(e.read())
+            with e:
+                return e.code, json.loads(e.read())
 
     def state(self):
         return json.loads(urlopen("http://127.0.0.1:%d/api/state" % self.port).read())

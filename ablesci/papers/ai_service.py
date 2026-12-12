@@ -181,6 +181,7 @@ class AIService:
                 raise ValueError("AI 返回内容过大")
             return json.loads(raw)
         except HTTPError as exc:
+            exc.close()
             raise ValueError(f"AI 请求未完成（HTTP {exc.code}），请核对密钥、模型和余额，或稍后手动重试") from None
         except (URLError, TimeoutError, OSError):
             raise ValueError("AI 连接未完成，未自动重试；本地功能不受影响") from None
