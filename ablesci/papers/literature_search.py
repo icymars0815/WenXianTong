@@ -2,6 +2,7 @@
 import os
 import threading
 import time
+from datetime import date
 from xml.etree import ElementTree
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -11,9 +12,10 @@ from ablesci.papers.metadata import get_json, metadata_bytes, reconstruct_abstra
 
 _semantic_lock = threading.Lock()
 _last_semantic = 0.0
+_WORK_FIELDS = "id,doi,title,authorships,publication_year,primary_location,open_access,cited_by_count,is_retracted"
 
 def search_works(query, cursor="*", year_from=None, year_to=None, open_access=False, page_size=50, mode="keyword", api_key=None,
-                 *, abstracts=False):
+                 *, abstracts=False, publication_since=None, publication_until=None):
     if mode not in ("keyword", "exact", "semantic"):
         raise ValueError("搜索模式须为 keyword、exact 或 semantic")
     limit = 2000 if mode == "semantic" else 500
@@ -45,9 +47,18 @@ def search_works(query, cursor="*", year_from=None, year_to=None, open_access=Fa
         raise ValueError("语义搜索每次最多 50 条，不支持游标翻页")
     if open_access:
         filters.append("is_oa:true")
+    if publication_since:
+        start = max(date.fromisoformat(publication_since), date(int(year_from or 1800), 1, 1))
+        end = date(int(year_to or 2100), 12, 31)
+        if publication_until:
+            end = min(end, date.fromisoformat(publication_until))
+        if start > end:
+            return dict(records=[], total=0, next_cursor=None)
+        filters = [f for f in filters if "publication_date:" not in f]
+        filters.extend(["from_publication_date:" + start.isoformat(), "to_publication_date:" + end.isoformat()])
     search_field = {"keyword": "search", "exact": "search.exact", "semantic": "search.semantic"}[mode]
     params = {search_field: query.strip(), "per-page": page_size,
-              "select": "id,doi,title,authorships,publication_year,primary_location,open_access,cited_by_count,is_retracted,relevance_score"}
+              "select": _WORK_FIELDS + ",relevance_score"}
     if mode != "semantic":
         params["cursor"] = cursor
     if abstracts:
@@ -57,6 +68,16 @@ def search_works(query, cursor="*", year_from=None, year_to=None, open_access=Fa
     key = (api_key if api_key is not None else os.environ.get("OPENALEX_API_KEY", "")).strip()
     if not key and mode != "semantic" and cursor != "*":
         raise ValueError("OpenAlex 游标翻页需要免费 API Key；请在服务进程环境中配置 OPENALEX_API_KEY 后重启")
+    data = _works_request(params, key, mode)
+    records = _work_records(data, page_size, abstracts)
+    meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+    return dict(records=records, total=meta.get("count"), next_cursor=meta.get("next_cursor") if mode != "semantic" else None,
+                notice=str(meta.get("notice") or "")[:1000], cost_usd=meta.get("cost_usd"), mode=mode, source="OpenAlex",
+                key_configured=bool(key), paging_requires_api_key=mode != "semantic",
+                usage_note="匿名额度共享；关键词游标翻页需免费 API Key，可在设置中配置。" if not key else "使用已配置的 API Key；额度以 OpenAlex 当前政策为准。")
+
+
+def _works_request(params, key, mode="keyword"):
     if key:
         params["api_key"] = key
     url = "https://api.openalex.org/works?" + urlencode(params)
@@ -83,6 +104,10 @@ def search_works(query, cursor="*", year_from=None, year_to=None, open_access=Fa
         raise ValueError("OpenAlex 检索失败，可能是网络、服务限额或接口不可用，请稍后重试") from None
     if not isinstance(data, dict) or not isinstance(data.get("results"), list):
         raise ValueError("OpenAlex 返回格式异常")
+    return data
+
+
+def _work_records(data, page_size, abstracts):
     records = []
     def obj(value):
         return value if isinstance(value, dict) else {}
@@ -102,11 +127,18 @@ def search_works(query, cursor="*", year_from=None, year_to=None, open_access=Fa
                             is_retracted=work.get("is_retracted"), relevance_score=work.get("relevance_score")))
         if abstracts:
             records[-1]["abstract"] = reconstruct_abstract(work.get("abstract_inverted_index"))
-    meta = obj(data.get("meta"))
-    return dict(records=records, total=meta.get("count"), next_cursor=meta.get("next_cursor") if mode != "semantic" else None,
-                notice=str(meta.get("notice") or "")[:1000], cost_usd=meta.get("cost_usd"), mode=mode, source="OpenAlex",
-                key_configured=bool(key), paging_requires_api_key=mode != "semantic",
-                usage_note="匿名额度共享；关键词游标翻页需免费 API Key，可在设置中配置。" if not key else "使用已配置的 API Key；额度以 OpenAlex 当前政策为准。")
+    return records
+
+
+def works_by_filter(condition, size, key, *, seed=False):
+    fields = _WORK_FIELDS + (",referenced_works,ids" if seed else ",abstract_inverted_index")
+    data = _works_request({"filter": condition, "per-page": size, "select": fields}, key)
+    if seed:
+        if len(data["results"]) != 1 or not isinstance(data["results"][0], dict):
+            raise ValueError("OpenAlex 未能唯一定位种子论文")
+        return data["results"][0]
+    meta = data.get("meta") or {}
+    return _work_records(data, size, True), meta.get("count")
 
 
 EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"

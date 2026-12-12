@@ -8,6 +8,11 @@ from ablesci.papers import local_library
 from ablesci.server.api_library import public_row
 
 
+def openalex_key(c):
+    vault = c.openalex_vault
+    return vault.load() if vault.exists() else os.environ.get("OPENALEX_API_KEY", "")
+
+
 def literature_page(c, body, *, abstracts=False):
     query = (body.get("query"), body.get("cursor", "*"), body.get("year_from"), body.get("year_to"),
              body.get("open_access", False), body.get("page_size", 50))
@@ -21,9 +26,11 @@ def literature_page(c, body, *, abstracts=False):
                 reply["abstract_warning"] = "PubMed 摘要不可用，保留题录待核对"
     else:
         from ablesci.papers.literature_search import search_works
-        vault = c.openalex_vault
-        key = vault.load() if vault.exists() else os.environ.get("OPENALEX_API_KEY", "")
-        reply = search_works(*query, body.get("mode", "keyword"), key, **({"abstracts": True} if abstracts else {}))
+        options = {"abstracts": True} if abstracts else {}
+        if body.get("publication_since") and abstracts:
+            options["publication_since"] = body["publication_since"]
+            options["publication_until"] = body.get("publication_until")
+        reply = search_works(*query, body.get("mode", "keyword"), openalex_key(c), **options)
     return reply
 
 

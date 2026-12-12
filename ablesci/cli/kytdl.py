@@ -172,8 +172,10 @@ def cmd_research(client, args):
     result = ensure_running(client, probe=lambda: client.post("/api/research", body, timeout=600))
     if not result.get("ok"):
         return dict(result, error=result.get("export_error") or "研究操作未完成"), BUSINESS
+    changes = result.get("changes") or {}
     pending = (result.get("skipped") or result.get("stale") or result.get("needs_action") or result.get("not_indexed")
-               or result.get("table_errors") or (result.get("search") or {}).get("warnings")
+               or result.get("table_errors") or (changes or result.get("search") or {}).get("warnings")
+               or any(changes.get(k) for k in ("pending_sources", "retracted", "conflicts"))
                or any(page.get("table_error") for page in result.get("pages", [])))
     return result, NEEDS if pending else OK
 
@@ -1105,7 +1107,7 @@ def main(argv=None, client=None):
         if extra:
             render(extra)
     else:
-        full = args.command == "research" and args.action in ("read", "find", "extract", "notes")
+        full = args.command == "research" and args.action in ("read", "find", "extract", "notes", "tables", "ocr")
         render({k: v for k, v in data.items() if k != "ok"}, full=full)
     return code
 

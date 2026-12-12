@@ -1,5 +1,6 @@
 .venv/
 .venv-asreview/
+.venv-ocr/
 data/
 __pycache__/
 *.log

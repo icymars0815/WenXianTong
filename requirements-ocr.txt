@@ -1,0 +1,4 @@
+# Optional local CPU worker, validated together under Python 3.12.
+rapidocr-onnxruntime==1.4.4
+img2table==1.4.2
+onnxruntime==1.32.0

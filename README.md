@@ -56,6 +56,17 @@ kytdl research docs --json
 
 默认使用本地全文检索和 PyMuPDF。可选的 ASReview 按已有纳排判断排序，表格提取结果和扫描页仍需回看原图。详见 [筛选、全文和笔记操作](AI_GUIDE.md#研究清单与全文证据) 与 [同类项目评估](docs/RESEARCH_PROJECT_COMPARISON.md)。
 
+### 扫描件、跨页表格与检索更新
+
+本机可选识别环境使用 RapidOCR 和 img2table。第一次部署见[安装与使用](AI_GUIDE.md#扫描件与复杂表格)。以下命令可直接查看本地 PDF，不会把未核验的文件加入知识库。
+
+```bat
+kytdl research ocr --file "扫描件.pdf" --save --json
+kytdl research tables --file "扫描件.pdf" --pages 3-4 --header-rows 2 --join --save --json
+```
+
+已核验的文献可用 `kytdl research index --library --ocr --json` 补识别，检索结果中的 `origin=rapidocr` 需要对照原图。对已有筛选清单，用 `kytdl research chase <review_id>` 追踪已纳入论文的参考文献及后续引用，用 `kytdl research update <review_id>` 追加检索结果。原有判断保留，新记录先进入待定。详见[引文追踪与增量检索](AI_GUIDE.md#引文追踪与增量检索)。
+
 ## 查自己的文献库
 
 ```bat

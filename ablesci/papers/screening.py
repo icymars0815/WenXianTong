@@ -12,7 +12,7 @@ from ablesci.papers.research_store import alternatives, expression, tokens, save
 from ablesci.website.reference_check import title_agrees
 
 
-def discover(body, fetch):
+def discover(body, fetch, *, page_state=None):
     source = body.get("source", "both")
     sources = ["openalex", "pubmed"] if source == "both" else [source]
     pages, size = body.get("pages", 1), body.get("page_size", 25)
@@ -24,12 +24,14 @@ def discover(body, fetch):
         raise ValueError("检索词不能为空")
     records, history, warnings = [], [], []
     for provider in sources:
-        cursor = "*"
+        cursor = page_state["cursor"] if page_state is not None else "*"
         for _ in range(pages):
             try:
                 result = fetch(dict(body, source=provider, cursor=cursor, page_size=size))
             except ValueError as exc:
                 warnings.append(provider + " " + str(exc)[:250])
+                if page_state is not None:
+                    page_state["incomplete"] = True
                 break
             rows = result["records"]
             history.append(dict(source=provider, count=len(rows), total=result.get("total"),
@@ -37,9 +39,21 @@ def discover(body, fetch):
             if result.get("abstract_warning"):
                 warnings.append(result["abstract_warning"])
             records.extend(dict(r, source=provider) for r in rows)
-            if not rows or not result.get("next_cursor") or result["next_cursor"] == cursor:
+            following = result.get("next_cursor")
+            more = bool(following and rows and following != cursor)
+            if page_state is not None:
+                page_state["seen"] = page_state.get("seen", 0) + len(rows)
+                total = result.get("total")
+                if isinstance(total, int) and page_state["seen"] >= total:
+                    more = False
+                elif (following and following == cursor) or (isinstance(total, int) and not more and page_state["seen"] < total):
+                    warnings.append(provider + " 未返回有效的下一页，请检查检索上限或缩小范围")
+                    page_state["incomplete"] = True
+                    break
+                page_state.update(cursor=following if more else cursor, incomplete=more)
+            if not more:
                 break
-            cursor = result["next_cursor"]
+            cursor = following
     if not history:
         raise ValueError(" / ".join(warnings) or "文献检索失败")
     return records, dict(history=history, warnings=warnings, retrieved=now(),
@@ -78,21 +92,56 @@ def from_csv(text, use_labels):
     return rows
 
 
-def deduplicate(rows):
-    """Merge only consistent DOI matches. Keep the two source records if their titles conflict."""
-    records, dois, titles = [], {}, {}
+def _identity(source, row):
+    provider, sid = source["source"], str(source.get("id") or "")
+    if provider == "csv":
+        # CSV line numbers are scoped to a file. Do not use them as external IDs.
+        return ("csv", normalize(row["title"]), tuple(row.get("authors") or ()), str(row.get("year") or ""),
+                row["abstract"]) if not row["doi"] else None
+    if provider == "openalex":
+        sid = sid.rstrip("/").split("/")[-1].upper()
+    if provider == "pubmed":
+        sid = sid.removeprefix("PMID:") or row.get("pmid")
+    return (provider, sid) if sid else None
+
+
+def deduplicate(rows, existing=None, matched=None):
+    """Append without renumbering any saved decisions, even on conflicts or repeated citation paths."""
+    records = existing if existing is not None else []
+    dois, ids, titles = {}, {}, {}
+
+    def remember(row):
+        if row["doi"]:
+            dois.setdefault(row["doi"], {})[row["number"]] = row
+        for source in row["sources"]:
+            key = _identity(source, row)
+            if key:
+                ids.setdefault(key, {})[row["number"]] = row
+        title = normalize(row["title"])
+        if title:
+            titles.setdefault(title, row)
+
+    for row in records:
+        remember(row)
     for original in rows:
         row = dict(original)
         row["doi"] = doi_value(row.get("doi") or "")
         row["title"] = row.get("title") or ""
         row["abstract"] = row.get("abstract") or ""
         source = dict(source=row["source"], id=row.get("id", ""))
+        if row.get("filename"):
+            source["filename"] = row["filename"]
         row["sources"] = [source]
         row["abstract_source"] = row["source"] if row["abstract"] else None
-        same = dois.get(row["doi"])
-        if same and (not same["title"] or not row["title"] or title_agrees(row["title"], same["title"])):
-            same["sources"].append(source)
-            for k in ("title", "year", "journal", "authors", "pmid"):
+        related = {**ids.get(_identity(source, row), {}), **dois.get(row["doi"], {})}
+        same = next((r for r in related.values()
+                     if (not r["doi"] or not row["doi"] or r["doi"] == row["doi"])
+                     and (not r["title"] or not row["title"] or r["title"] == row["title"]
+                          or title_agrees(row["title"], r["title"]))), None)
+        if same:
+            if source not in same["sources"]:
+                same["sources"].append(source)
+            for k in ("doi", "title", "year", "journal", "authors", "pmid"):
                 if not same.get(k) and row.get(k):
                     same[k] = row[k]
             if not same["abstract"] and row["abstract"]:
@@ -103,31 +152,37 @@ def deduplicate(rows):
                 same.update(label_conflict=True, imported_label=None)
             elif row.get("imported_label") and not same.get("label_conflict"):
                 same["imported_label"] = row["imported_label"]
-            continue
-        row["number"] = len(records) + 1
-        if same:
-            same["doi_conflict"] = row["doi_conflict"] = True
-        elif row["doi"]:
-            dois[row["doi"]] = row
-        key = normalize(row["title"])
-        if key and key in titles:
-            other = titles[key]
-            row["possible_duplicate"] = other["number"]
-            other["possible_duplicate"] = row["number"]
-        elif key:
-            titles[key] = row
-        records.append(row)
+            for path in row.get("citation_paths", []):
+                if path not in same.setdefault("citation_paths", []):
+                    same["citation_paths"].append(path)
+            row = same
+        else:
+            row["number"] = len(records) + 1
+            for other in related.values():
+                other["doi_conflict"] = row["doi_conflict"] = True
+            other = titles.get(normalize(row["title"]))
+            if other:
+                row["possible_duplicate"] = other["number"]
+                other["possible_duplicate"] = row["number"]
+            records.append(row)
+        remember(row)
+        if matched is not None:
+            matched.append(row["number"])
     return records
 
 
-def create(db, store, rows, meta, name):
-    records = deduplicate(rows)
+def inventory(store, records, meta):
     refs = [dict(doi=r["doi"], title=r["title"], authors=r.get("authors", []), year=r.get("year")) for r in records]
     try:
         for record, match in zip(records, local_library.match_many(store.root, refs)):
             record["in_local_library"] = bool(match)
     except (OSError, ValueError):
         meta.setdefault("warnings", []).append("本地库存未能核实")
+
+
+def create(db, store, rows, meta, name):
+    records = deduplicate(rows)
+    inventory(store, records, meta)
     meta.update(raw_count=len(rows), unique_count=len(records))
     rid = uuid.uuid4().hex[:12]
     stamp = now()
@@ -233,14 +288,20 @@ def screen(db, rid, body):
 
 def export(db, folder, rid, body):
     review = screen(db, rid, body)
+    review["discovery_history"] = history(db, rid)
     review["decision_history"] = [dict(d) for d in db.execute("SELECT * FROM decisions WHERE review=? ORDER BY rowid", (rid,))]
     fields = ("number", "title", "abstract", "authors", "year", "journal", "doi", "included", "reason", "is_retracted",
-              "flags", "sources", "suggestion", "include_hits", "exclude_hits", "missing", "asreview_rank")
+              "flags", "sources", "suggestion", "include_hits", "exclude_hits", "missing", "asreview_rank", "citation_paths")
     rows = []
     for r in review["records"]:
         item = dict(r, included={"include": 1, "exclude": 0}.get(r["label"], ""),
+                    citation_paths=json.dumps(r.get("citation_paths", []), ensure_ascii=False),
                     sources="; ".join(s["source"] + "/" + str(s["id"]) for s in r["sources"]))
         for k in ("authors", "flags", "include_hits", "exclude_hits", "missing"):
             item[k] = "; ".join(item.get(k) or [])
         rows.append(item)
     return dict(review_id=rid, total=len(rows), labels=review["labels"], **save_files(folder, "screening", review, fields, rows))
+
+
+def history(db, rid):
+    return [json.loads(row[0]) for row in db.execute("SELECT detail FROM discoveries WHERE review=? ORDER BY rowid", (rid,))]

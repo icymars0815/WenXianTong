@@ -16,6 +16,8 @@ CREATE TABLE IF NOT EXISTS reviews(
 CREATE TABLE IF NOT EXISTS decisions(
   review TEXT NOT NULL, number INTEGER NOT NULL, label TEXT NOT NULL, reason TEXT NOT NULL, updated TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS history ON decisions(review, number);
+CREATE TABLE IF NOT EXISTS discoveries(review TEXT NOT NULL, detail TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS discovery_review ON discoveries(review);
 CREATE TABLE IF NOT EXISTS documents(
   digest TEXT PRIMARY KEY, doi TEXT NOT NULL, title TEXT NOT NULL, source TEXT NOT NULL,
   pages INTEGER NOT NULL, warnings TEXT NOT NULL, version TEXT NOT NULL, indexed TEXT NOT NULL);
@@ -27,6 +29,12 @@ CREATE VIRTUAL TABLE IF NOT EXISTS passages USING fts5(
 CREATE TABLE IF NOT EXISTS notes(
   id TEXT PRIMARY KEY, digest TEXT NOT NULL, page INTEGER NOT NULL, begin INTEGER NOT NULL,
   quote TEXT NOT NULL, note TEXT NOT NULL, tag TEXT NOT NULL, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS page_analysis(
+  digest TEXT NOT NULL, page INTEGER NOT NULL, source_checksum TEXT NOT NULL,
+  result TEXT NOT NULL, checksum TEXT NOT NULL, PRIMARY KEY(digest,page));
+CREATE VIRTUAL TABLE IF NOT EXISTS ocr_passages USING fts5(
+  digest UNINDEXED, page UNINDEXED, original UNINDEXED, checksum UNINDEXED, body, tokenize='unicode61');
+CREATE TABLE IF NOT EXISTS ocr_notes(id TEXT PRIMARY KEY, page_checksum TEXT NOT NULL);
 """
 
 

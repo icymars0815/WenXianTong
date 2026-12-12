@@ -1,4 +1,5 @@
 """Argument parsing and local input files for the kytdl research subcommands."""
+import base64
 import sys
 from pathlib import Path
 
@@ -34,6 +35,20 @@ def commands(sub, common, run):
     s.add_argument("--use-labels", action="store_true", help="retain explicitly provided 0/1 screening decisions")
     rules(s)
     command("list", "list saved search and screening sets for this account")
+    s = command("update", "add discoveries to an existing review, preserving record numbers and decisions")
+    s.add_argument("target", metavar="REVIEW")
+    mode = s.add_mutually_exclusive_group()
+    mode.add_argument("--since", metavar="YYYY-MM-DD", help="use a specific start date")
+    mode.add_argument("--full", action="store_true", help="replay the original search without a date cutoff")
+    mode.add_argument("--file", help="merge a local CSV without importing labels or making requests")
+    s.add_argument("--pages", type=int, help="fetch up to this many pages per source, 1 to 5")
+    s = command("chase", "add one level of references and/or citing papers from OpenAlex")
+    s.add_argument("target", metavar="REVIEW")
+    s.add_argument("--ids", help="seed record numbers, defaults to included records")
+    s.add_argument("--direction", choices=("both", "backward", "forward"), default="both")
+    s.add_argument("--limit", type=int, default=20, help="per seed and direction, 1 to 50")
+    s = command("history", "list search updates, changes and citation paths")
+    s.add_argument("target", metavar="REVIEW")
     s = command("screen", "resume or refine a review using its saved records")
     s.add_argument("target", metavar="REVIEW")
     s.add_argument("--asreview", action="store_true", help="prioritize undecided records with optional local ASReview")
@@ -58,6 +73,24 @@ def commands(sub, common, run):
     scope.add_argument("--doi")
     scope.add_argument("--library", action="store_true")
     s.add_argument("--rebuild", action="store_true")
+    s.add_argument("--ocr", action="store_true", help="also recognize text-poor pages with local RapidOCR")
+    s = command("ocr", "recognize scanned pages locally, keeping native text and OCR evidence separate")
+    s.add_argument("target", nargs="?", metavar="DOI_OR_HASH")
+    s.add_argument("--task")
+    s.add_argument("--file", help="preview a local PDF without indexing it")
+    s.add_argument("--save", action="store_true", help="export OCR lines, positions and confidence")
+    choice = s.add_mutually_exclusive_group()
+    choice.add_argument("--pages", help="force OCR on selected physical PDF pages")
+    choice.add_argument("--all-pages", action="store_true")
+    s.add_argument("--rebuild", action="store_true")
+    s = command("tables", "extract complex tables, preserving merged cells and physical page positions")
+    s.add_argument("target", nargs="?", metavar="DOI_OR_HASH")
+    s.add_argument("--file", help="preview a local PDF without indexing it")
+    s.add_argument("--pages")
+    s.add_argument("--header-rows", type=int, default=1)
+    s.add_argument("--join", action="store_true", help="also group matching headers on adjacent pages as candidates")
+    s.add_argument("--save", action="store_true")
+    s.add_argument("--rebuild", action="store_true")
     s = command("docs", "list indexed documents and check source availability")
     s.add_argument("--task")
     s = command("find", "retrieve original passages with page numbers and source hashes")
@@ -78,6 +111,7 @@ def commands(sub, common, run):
     s.add_argument("--task")
     s.add_argument("--field", action="append", required=True, help='repeat --field "name=phrase OR alias"')
     s.add_argument("--tables", action="store_true", help="also capture cells under matching table headers")
+    s.add_argument("--header-rows", type=int, default=1)
     s.add_argument("--limit", type=int, default=3, help="per field and paper")
     s.add_argument("--save", action="store_true", help="also save JSON and CSV")
     s = command("note", "save an exact quote with an optional interpretation and tag")
@@ -87,6 +121,7 @@ def commands(sub, common, run):
     quote.add_argument("--quote")
     quote.add_argument("--quote-file")
     s.add_argument("--start", type=int, help="zero-based character position within the page")
+    s.add_argument("--ocr", action="store_true", help="anchor to OCR output and flag for image verification")
     s.add_argument("--note")
     s.add_argument("--tag")
     s = command("notes", "search saved quotations and notes, rechecking their sources")
@@ -103,17 +138,22 @@ def numbers(value):
     for part in value.split(","):
         lo, hyphen, hi = part.strip().partition("-")
         start, end = int(lo), int(hi) if hyphen else int(lo)
-        if not 1 <= start <= end <= 2000:
+        if not 1 <= start <= end:
             raise ValueError("请用逗号分隔正整数或升序范围")
-        result.extend(range(start, end + 1))
-        if len(result) > 2000:
+        if end - start + 1 + len(result) > 2000:
             raise ValueError("所选序号过多")
+        result.extend(range(start, end + 1))
     return list(dict.fromkeys(result))
 
 
 def request(args):
     data = {k: v for k, v in vars(args).items() if v is not None and k not in ("command", "run", "json")}
-    if args.action == "import":
+    if "file" in data and args.action in ("ocr", "tables"):
+        path = Path(data.pop("file"))
+        if path.suffix.lower() != ".pdf" or path.stat().st_size > 26_000_000:
+            raise ValueError("本地预览请选择不超过 26 MB 的 PDF 文件")
+        data.update(pdf_base64=base64.b64encode(path.read_bytes()).decode("ascii"), filename=path.name)
+    elif "file" in data:
         file = data.pop("file")
         data["text"] = sys.stdin.read() if file == "-" else Path(file).read_text(encoding="utf-8-sig")
         data["filename"] = Path(file).name
@@ -122,7 +162,7 @@ def request(args):
         data["quote"] = (sys.stdin.read() if file == "-" else Path(file).read_text(encoding="utf-8-sig")).rstrip("\r\n")
     if "ids" in data:
         data["ids"] = numbers(data["ids"])
-    if args.action == "read" and "pages" in data:
+    if args.action in ("read", "ocr", "tables") and "pages" in data:
         data["pages"] = numbers(data["pages"])
     if "output" in data:
         data["output"] = str(Path(data["output"]).absolute())

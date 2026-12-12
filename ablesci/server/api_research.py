@@ -1,9 +1,9 @@
 """Authenticated CLI research operations. No website writes, paid requests or LLM calls."""
 from ablesci.flow import tasks
-from ablesci.papers import knowledge, screening
+from ablesci.papers import discovery, knowledge, screening
 from ablesci.papers.paste_parser import make_record
 from ablesci.papers.research_store import workspace, home
-from ablesci.server.api_search import literature_page
+from ablesci.server.api_search import literature_page, openalex_key
 
 
 def _collect(c, active, review, body):
@@ -62,6 +62,21 @@ def handle(c, body):
             tasks.get(store.data, active, body["task"])
     with workspace(store, active) as db:
         folder = home(store, active)
+        if action in ("update", "chase", "history"):
+            review = screening.load(db, rid)
+            if action == "history":
+                return dict(review_id=rid, search=review["search"], events=screening.history(db, rid),
+                            paths=[dict(number=r["number"], **path) for r in review["records"]
+                                   for path in r.get("citation_paths", [])])
+            if action == "chase":
+                rows, event = discovery.chase(review, body, openalex_key(c))
+            else:
+                rows, event = discovery.update(review, body, lambda req: literature_page(c, req, abstracts=True))
+            if c.accounts.active_id != active:
+                raise ValueError("账户已变化，请重新运行")
+            event = discovery.apply(db, store, review, rows, event)
+            result = screening.screen(db, rid, {})
+            return dict(result, changes=event, task_ids=_related(store, active).get(rid, []))
         if action in ("search", "import"):
             rid = screening.create(db, store, rows, meta, body.get("name"))
         if action == "decide":
@@ -77,9 +92,11 @@ def handle(c, body):
             return screening.export(db, folder, rid, body)
         if action == "collect":
             return _collect(c, active, screening.load(db, rid), body)
-        if action == "index":
+        if action in ("index", "ocr", "tables"):
             with store.research_lock:
-                return knowledge.index(db, store, active, body)
+                if action == "index":
+                    return knowledge.index(db, store, active, body)
+                return knowledge.analyze(db, store, folder, body)
         if action == "docs":
             return knowledge.catalog(db, store, body.get("task"))
         if action == "read":

@@ -85,8 +85,52 @@ kytdl research notes --task <task_id> --tag "剂量" --query "关键词" --save 
 - **获取**　`collect` 默认对全部已纳入记录创建免费任务。可选 `--mode local`、`--ids`、`--name`、`--output`，每批最多 200 条。撤稿提示、DOI 冲突、缺乏检索信息会中止本次创建。新任务预算为零，已存在任务的授权不变。先查 `list` 或 `screen` 返回的 `task_ids`，避免重复建任务。用 `task status`、`task watch` 和 `inbox` 跟进。
 - **索引**　仅处理已核验文件。可用 `index --library` 或 `index --doi <DOI>`。新论文到达后再运行一次 `index --task <task_id>`，未变的文件会复用索引。用 `--rebuild` 重建页文本。检查 `not_indexed` 中未就绪的任务行和 `skipped` 中的异常文件。`find` 和 `extract` 的 `coverage` 给出已索引篇数、物理页数和文字不足提示，页数包含扫描页。筛选清单、索引、笔记和导出件位于本机 `data/research/` 对应账户目录。保留这些文件及原 PDF，禁止提交或擅自上传。
 - **原文**　`docs` 返回 DOI、SHA-256、可用性及提示，同 DOI 多版本用至少 12 位的唯一文件摘要。页码从 PDF 第一页开始计 1。`read` 默认全部页，`--save` 留存带页码的 Markdown，`--image` 每次最多 10 页，`--tables` 提供表格和坐标。`find` 默认同页含全部词，`--any` 匹配任一词，`--exact` 按分词后短语匹配，用 `--limit` 控制结果数。
-- **信息提取**　`extract` 可改为单篇 DOI 或文件摘要。每个字段支持多个候选词，`--limit` 分别限制每篇每字段的正文片段数和表格单元格数。`candidate` 给出原文、页内字符位置和回看命令。`table_candidate` 同时给出列名、整行、表格坐标和页码。`no_match` 只表示没有命中。遇到扫描页、单位、脚注、跨页表格、统计量或组别，必须回看原图及上下文再使用。这里没有 OCR 或自动生成结论的步骤。
+- **信息提取**　`extract` 可改为单篇 DOI 或文件摘要。每个字段支持多个候选词，`--limit` 分别限制每篇每字段的正文片段数和表格单元格数。`candidate` 给出原文、页内字符位置和回看命令。`table_candidate` 同时给出列名、整行、表格坐标和页码。`no_match` 只表示没有命中。遇到扫描页、单位、脚注、跨页表格、统计量或组别，必须回看原图及上下文再使用。扫描页可按下文先做本地 OCR，保留原图核对。
 - **笔记与复核**　`note` 只保存能在指定页逐字定位的引文。可用 `--quote-file 文件名` 或 `--quote-file -`，同页重复时加从 0 开始的 `--start`，区间右端 `end` 不含在内。解读放入 `--note`。查阅 `notes` 可用 `--target` 或 `--task` 限制范围。`extract` 与 `notes` 加 `--save` 写入新 JSON 和 CSV。若出现 `stale`、`skipped`、表格解析错误或来源警告，先处理提示并核对原件，不能把未读到的内容当作阴性结果。
+
+#### 扫描件与复杂表格
+
+识别使用单独的本地 CPU 环境。已存在 `.venv-ocr\Scripts\python.exe` 且依赖可用时直接使用。新安装在项目根目录用 Windows 命令准备一次，完成后无需联网识别。
+
+```bat
+py -3.12 -m venv .venv-ocr
+.venv-ocr\Scripts\python.exe -m pip install -r requirements-ocr.txt
+.venv-ocr\Scripts\python.exe -m pip check
+```
+
+```text
+kytdl research ocr --file "一份扫描件.pdf" --pages 2-4 --save --json
+kytdl research tables --file "一份扫描件.pdf" --pages 3-4 --header-rows 2 --join --save --json
+kytdl research index --task <task_id> --ocr --json
+kytdl research ocr --task <task_id> --json
+kytdl research ocr <DOI或文件摘要> --pages 2,5-6 --save --json
+kytdl research tables <DOI或文件摘要> --pages 3-4 --header-rows 2 --join --save --json
+kytdl research extract <DOI或文件摘要> --tables --header-rows 2 --field "终点=Measurements / Final" --save --json
+kytdl research note <DOI或文件摘要> --page 2 --quote "识别到的原句" --ocr --note "已对照原图" --json
+```
+
+- **先看本地文件。** 无 DOI 或尚未核对身份的 PDF 可以直接用 `ocr --file` 或 `tables --file` 预览。上限为 26 MB、1000 页。通过本机服务处理，`preview_only=true`、`identity_verified=false`。原文件保持原样，结果不会写入全文索引、文献库、笔记或下载队列。需要留存结果时加 `--save`。书目身份仍须单独核实。
+- **已核验论文。** `index --ocr` 可在建库时补识别。建库后也可单独用 `ocr`，默认处理去空白后文字少于 50 字符的页。含扫描图和长页眉的混合页可能漏选，给单篇指定 `--pages` 强制识别这些页，或用 `--all-pages` 识别全部页。结果按文件 SHA-256 和页码缓存，重跑会复用，`--rebuild` 可重新识别。长文档宜按页分批。缺少识别环境时普通检索和原有 PDF 阅读仍可用。
+- **识别出处。** `find`、`read`、`extract` 和 `notes` 用 `origin=rapidocr` 标记识别内容，`origin=pdf` 表示来自 PDF 文字层。原来的页文本和笔记位置保留。OCR 文字另存，`read` 可同时返回 `ocr_text`、`ocr_lines`、置信度和坐标。识别内容只可作为候选，逐个对照 `read --pages ... --image` 的原图，尤其要核对小数点、负号、单位和上下标。`note --ocr` 核对的是识别文字，不能证明识别正确。识别文字变化后相关旧笔记会提示复核。
+- **复杂表格。** 先运行 `tables`，再用 `read --tables` 或 `extract --tables` 读取缓存中的表格。无高级识别缓存时，后两条命令沿用 PyMuPDF。表头默认 1 行，`--header-rows` 支持 1 至 6 行。多行表头用 ` / ` 拼接，`merged_cells` 记录跨行跨列。表格和单元格的坐标对应识别时的页面像素，按返回的 `scale` 换算到 PDF 页。注意原图导出时的缩放可能不同。
+- **跨页与导出。** `--join` 只将相邻物理页上列名完整、规范化后相同且在各自页内唯一的表头分组。检查 `continuation_candidate`、表题、脚注、原页及每行的 `page` 和 `table`。同表头也可能来自不同实验，缺重复表头时需手工核对。JSON 留存逐页结构，CSV 按单元格导出。表头选错、识别空白或未发现表格都不能作为阴性证据。
+
+#### 引文追踪与增量检索
+
+```text
+kytdl research chase <review_id> --ids 1,3 --direction both --limit 20 --json
+kytdl research update <review_id> --json
+kytdl research update <review_id> --since 2026-11-01 --pages 3 --json
+kytdl research update <review_id> --full --pages 5 --json
+kytdl research update <review_id> --file 新题录.csv --json
+kytdl research history <review_id> --json
+kytdl research export <review_id> --json
+```
+
+- **引文追踪。** 默认使用已纳入论文，或用 `--ids` 指定 1 至 10 个种子。每次扩展一层，`backward` 查参考文献，`forward` 查引用该文的后续论文，默认 `both`。每篇每方向取 1 至 50 条，默认 20 条。向 OpenAlex 查询种子标识和关联题录，核对题名和标识后再扩展。查看 `changes.runs` 的 `total`、`fetched` 和 `more`，留意接口覆盖和数量限制。重复发现合并记录，保留各个种子和方向。可在 `history.paths` 或导出的 `citation_paths` 核对路径。
+- **增量。** `update` 沿用原关键词、年份、开放获取条件和每页条数。按来源分别记录进度，已完成的来源默认回看 7 天，减少边界漏项。PubMed 使用记录创建日期，OpenAlex 使用发表日期，后者会漏掉较早发表但最近才被收录的条目。按需用 `--since` 拉长区间，或 `--full` 按原式重查以补漏和核对撤稿变化。只对这次实际取回的记录检查变化，未返回的旧记录保留。
+- **中断与补查。** 各来源每次最多 5 页。遇到 `changes.pending_sources` 时检查 `warnings` 和 `runs`，处理好接口错误后直接再运行 `update <review_id>` 续查。不要重复附加 `--since` 或 `--full`，它们会另开查询窗口。OpenAlex 翻页可能需要服务端配置密钥。若上次初始检索的 `search.history` 仍显示 `more`，先用 `--full` 再续查以补齐历史结果。没有检索式的导入清单可用 `--file` 离线追加，每次最多 2000 行。
+- **判断与历史。** 查看 `changes.added`、`duplicates`、`existing`、`retracted` 和 `conflicts`。新记录全部待定，旧序号、理由和决定保留，追加 CSV 即使含有标签也不覆盖。撤稿和标识冲突需要复核。追踪和更新都不会自动纳入、创建下载任务或授权积分。核对后再用 `decide` 与 `collect --ids` 处理需要的条目。`history` 可查看历次更新，`export` 的 JSON 包含操作历史。
 
 ## 3. 跟踪与交付
 
