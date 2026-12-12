@@ -3,10 +3,11 @@ from ablesci.server import api_intake
 from ablesci.server import api_items
 from ablesci.server import api_library
 from ablesci.server import api_search
+from ablesci.server import api_research
 from ablesci.server import api_settings
 from ablesci.server import api_system
 
-MODULES = (api_search, api_library, api_intake, api_settings, api_items, api_system)
+MODULES = (api_search, api_research, api_library, api_intake, api_settings, api_items, api_system)
 ROUTES = {}
 for _module in MODULES:
     for _path, _route in _module.ROUTES.items():

@@ -2,16 +2,18 @@
 import os
 import threading
 import time
+from xml.etree import ElementTree
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 
 from ablesci.flow.core import doi_value
-from ablesci.papers.metadata import get_json
+from ablesci.papers.metadata import get_json, metadata_bytes, reconstruct_abstract
 
 _semantic_lock = threading.Lock()
 _last_semantic = 0.0
 
-def search_works(query, cursor="*", year_from=None, year_to=None, open_access=False, page_size=50, mode="keyword", api_key=None):
+def search_works(query, cursor="*", year_from=None, year_to=None, open_access=False, page_size=50, mode="keyword", api_key=None,
+                 *, abstracts=False):
     if mode not in ("keyword", "exact", "semantic"):
         raise ValueError("搜索模式须为 keyword、exact 或 semantic")
     limit = 2000 if mode == "semantic" else 500
@@ -48,6 +50,8 @@ def search_works(query, cursor="*", year_from=None, year_to=None, open_access=Fa
               "select": "id,doi,title,authorships,publication_year,primary_location,open_access,cited_by_count,is_retracted,relevance_score"}
     if mode != "semantic":
         params["cursor"] = cursor
+    if abstracts:
+        params["select"] += ",abstract_inverted_index"
     if filters:
         params["filter"] = ",".join(filters)
     key = (api_key if api_key is not None else os.environ.get("OPENALEX_API_KEY", "")).strip()
@@ -96,6 +100,8 @@ def search_works(query, cursor="*", year_from=None, year_to=None, open_access=Fa
                             year=work.get("publication_year"), journal=str(source.get("display_name") or "")[:300],
                             cited_by_count=work.get("cited_by_count"), is_oa=oa.get("is_oa"),
                             is_retracted=work.get("is_retracted"), relevance_score=work.get("relevance_score")))
+        if abstracts:
+            records[-1]["abstract"] = reconstruct_abstract(work.get("abstract_inverted_index"))
     meta = obj(data.get("meta"))
     return dict(records=records, total=meta.get("count"), next_cursor=meta.get("next_cursor") if mode != "semantic" else None,
                 notice=str(meta.get("notice") or "")[:1000], cost_usd=meta.get("cost_usd"), mode=mode, source="OpenAlex",
@@ -116,7 +122,34 @@ def _pubmed_get(endpoint, params):
         if delay > 0:
             time.sleep(delay)
         _last_pubmed = time.monotonic()
+        if endpoint == "efetch.fcgi":
+            url = EUTILS + endpoint + "?" + urlencode(dict(params, tool="KYTDL", retmode="xml"))
+            return metadata_bytes(url, "application/xml", 8_000_000)
         return get_json(EUTILS + endpoint + "?" + urlencode(dict(params, tool="KYTDL", retmode="json")))
+
+
+def pubmed_abstracts(records):
+    """One batch per result page, matched by PMID. Missing abstracts stay missing."""
+    ids = {r["pmid"] for r in records}
+    if not ids:
+        return
+    raw = _pubmed_get("efetch.fcgi", dict(db="pubmed", id=",".join(sorted(ids))))
+    if b"<!ENTITY" in raw:
+        raise ValueError("PubMed 摘要含不支持的 XML 声明")
+    abstracts = {}
+    for article in ElementTree.fromstring(raw).findall("PubmedArticle/MedlineCitation"):
+        pmid = article.findtext("PMID")
+        if pmid not in ids:
+            continue
+        parts = []
+        for paragraph in article.findall("Article/Abstract/AbstractText"):
+            label = paragraph.get("Label")
+            text = "".join(paragraph.itertext()).strip()
+            if text:
+                parts.append((label + " " if label else "") + text)
+        abstracts[pmid] = "\n".join(parts)[:30000]
+    for record in records:
+        record["abstract"] = abstracts.get(record["pmid"], "")
 
 
 def search_pubmed(query, cursor="*", year_from=None, year_to=None, open_access=False, page_size=50):

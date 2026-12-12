@@ -96,29 +96,35 @@ def apply_version_review(result, chunks):
     return result
 
 
+def verified_chunks(path, pdf_path=None):
+    """Return all verified page variants from a conversion, using recorded character offsets."""
+    raw = path.read_bytes()
+    manifest = json.loads(path.with_suffix(".json").read_text("utf-8"))
+    if manifest.get("schema") != 1 or hashlib.sha256(raw).hexdigest() != manifest.get("markdown_sha256"):
+        raise ValueError("Markdown 或转换索引已变化")
+    if pdf_path is not None and hashlib.sha256(Path(pdf_path).read_bytes()).hexdigest() != manifest["source_sha256"]:
+        raise ValueError("原 PDF 在转换后已变化")
+    text = raw.decode("utf-8")
+    chunks = []
+    seen = set()
+    for chunk in manifest["chunks"]:
+        start, end, page, order = (chunk[k] for k in ("start", "end", "page", "order"))
+        if (type(start) is not int or type(end) is not int or type(page) is not int or
+                not 0 <= start <= end <= len(text) or not 1 <= page <= manifest["page_count"] or
+                order not in ("original", "sorted", "blocks", "markdown") or (page, order) in seen):
+            raise ValueError("转换索引范围无效")
+        seen.add((page, order))
+        chunks.append(dict(page=page, order=order, text=text[start:end]))
+    chunks.sort(key=lambda c: (c["page"], ("sorted", "original", "blocks", "markdown").index(c["order"])))
+    return manifest, chunks
+
+
 def audit_markdown(md_path, title, doi, metadata=None, pdf_path=None, title_min=.90):
     """Software reviews only hashed Markdown spans; the optional PDF is read as bytes for integrity, never parsed."""
     from ablesci.flow.core import DOI_RE, doi_value, verify_text_evidence, review_blockers
     path = Path(md_path)
     try:
-        raw = path.read_bytes()
-        manifest = json.loads(path.with_suffix(".json").read_text("utf-8"))
-        if manifest.get("schema") != 1 or hashlib.sha256(raw).hexdigest() != manifest.get("markdown_sha256"):
-            raise ValueError("Markdown 或转换索引已变化")
-        if pdf_path is not None and hashlib.sha256(Path(pdf_path).read_bytes()).hexdigest() != manifest["source_sha256"]:
-            raise ValueError("原 PDF 在转换后已变化")
-        text = raw.decode("utf-8")
-        chunks = []
-        seen = set()
-        for chunk in manifest["chunks"]:
-            start, end, page, order = (chunk[k] for k in ("start", "end", "page", "order"))
-            if (type(start) is not int or type(end) is not int or type(page) is not int or
-                    not 0 <= start <= end <= len(text) or not 1 <= page <= manifest["page_count"] or
-                    order not in ("original", "sorted", "blocks", "markdown") or (page, order) in seen):
-                raise ValueError("转换索引范围无效")
-            seen.add((page, order))
-            chunks.append(dict(page=page, order=order, text=text[start:end]))
-        chunks.sort(key=lambda c: (c["page"], ("sorted", "original", "blocks", "markdown").index(c["order"])))
+        manifest, chunks = verified_chunks(path, pdf_path)
         embedded = next((doi_value(m.group()) for m in DOI_RE.finditer(manifest.get("embedded_metadata", ""))), "")
         result = verify_text_evidence(chunks, title, doi, metadata=metadata, sha256=manifest["source_sha256"],
                                       pages=manifest["page_count"], embedded_doi=embedded, title_min=title_min)

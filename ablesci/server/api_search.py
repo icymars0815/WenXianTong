@@ -8,17 +8,27 @@ from ablesci.papers import local_library
 from ablesci.server.api_library import public_row
 
 
-def route_literature_search(c, h, body, path, origin):
+def literature_page(c, body, *, abstracts=False):
     query = (body.get("query"), body.get("cursor", "*"), body.get("year_from"), body.get("year_to"),
              body.get("open_access", False), body.get("page_size", 50))
     if body.get("source") == "pubmed":
-        from ablesci.papers.literature_search import search_pubmed
+        from ablesci.papers.literature_search import search_pubmed, pubmed_abstracts
         reply = search_pubmed(*query)
+        if abstracts:
+            try:
+                pubmed_abstracts(reply["records"])
+            except Exception:
+                reply["abstract_warning"] = "PubMed 摘要不可用，保留题录待核对"
     else:
         from ablesci.papers.literature_search import search_works
         vault = c.openalex_vault
         key = vault.load() if vault.exists() else os.environ.get("OPENALEX_API_KEY", "")
-        reply = search_works(*query, body.get("mode", "keyword"), key)
+        reply = search_works(*query, body.get("mode", "keyword"), key, **({"abstracts": True} if abstracts else {}))
+    return reply
+
+
+def route_literature_search(c, h, body, path, origin):
+    reply = literature_page(c, body)
     root = c.store.root
     records = reply["records"]
     try:

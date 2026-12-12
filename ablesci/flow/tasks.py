@@ -34,8 +34,12 @@ def limits(body):
     return values
 
 
-def create(store, active, body):
-    if "base64" in body:
+def create(store, active, body, *, selected=None):
+    if selected is not None:
+        records = selected
+        if len(records) > 200:
+            raise ValueError("每次最多创建 200 条任务，请分批选择")
+    elif "base64" in body:
         records = import_file(str(body.get("filename", "")), base64.b64decode(body["base64"], validate=True),
                               preserve_rows=True)
     else:

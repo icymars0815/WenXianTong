@@ -469,6 +469,7 @@ class Store:
         self.lock = threading.RLock()
         self._site_spending_locks = {}
         self.delivery_lock = threading.Lock()
+        self.research_lock = threading.Lock()
         self.log = AppLog(self.root / "logs")
         self.file = self.root / "queue.json"
         recovered = False

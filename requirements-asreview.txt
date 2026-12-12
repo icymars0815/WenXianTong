@@ -1,0 +1,2 @@
+# Optional local active learning for kytdl research screen/export --asreview.
+asreview==3.1

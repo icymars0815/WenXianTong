@@ -46,6 +46,48 @@ kytdl task export <task_id> --json
 - **预算**　`--budget` 为任务全周期总积分上限，包含悬赏和付费高速下载。`--max-reward` 限制单篇悬赏，`--no-paid-download` 禁用付费高速通道。几个参数只收紧已有权限。检查 `budget.spent`、`pending`、`confirmed_unpublished` 和 `remaining`。待核实费用跨日仍占额度，已确认未发布金额另列。用户明确同意调整上限后才可执行 `kytdl task budget <task_id> --budget 120 --max-reward 20 --confirmed --json`。调整后重新查看待处理行，原有逐篇授权、每日限额和保留积分继续有效。
 - **交付**　指定新的本机空目录，或使用默认的 `data/deliveries/<task_id>`。后台会随进度补齐 PDF 和报告。`status` 重新核对来源，`update_pending` 为真时执行 `task export` 刷新目录。交付前确认 `export_error` 为空，读取 `manifest.json`、`下载报告.md`、两份 Excel 和 `文献PDF`。原件及已手动修改的交付文件均保留。若文件冲突，先向用户说明。`references.bib` 和 `references.ris` 收录可解析的非冲突书目，含尚未获取全文的文献。核对版本、撤稿标记、文件可读性与身份匹配，逐页渲染和首尾页检查无法证明原文没有缺页。
 
+### 研究清单与全文证据
+
+用户要按主题检索、做纳排或定位原文时进入这个流程。只需要下载原有清单时沿用 `get` 或 `task`。以下示例里的编号和引文需要换成上一条命令返回的实际值。
+
+#### 发现与筛选
+
+```text
+kytdl research search "fermentation" --source both --pages 2 --page-size 25 --year-from 2020 --name "初筛" --json
+kytdl research import 题录.csv --name "离线初筛" --json
+kytdl research list --json
+kytdl research screen <review_id> --include "fermentation OR fermented" --include "diet" --exclude "editorial" --rank "diet fermentation" --json
+kytdl research decide <review_id> include --ids 1,3-4 --reason "题名和摘要符合本轮范围" --json
+kytdl research decide <review_id> exclude --ids 2 --reason "文章类型不符合标准" --json
+kytdl research screen <review_id> --json
+kytdl research export <review_id> --json
+```
+
+- **来源与范围**　`search` 默认分别取 OpenAlex 和 PubMed 的第一页，每页 25 条。每个来源可取 1 至 5 页，每页 1 至 50 条，支持 `--year-to`、`--open-access` 和单独选择 `--source openalex` 或 `--source pubmed`。使用 PubMed 字段语法时选后者。OpenAlex 游标翻页可能需要密钥。检查 `search.history`、`more`、`warnings`、`raw_count` 和 `unique_count`，检索受限或还有后续页时要向用户说明。每次检索或导入都会生成独立的 `review_id`。重开已有清单用 `screen`。
+- **离线导入**　`import` 支持 UTF-8 CSV 和标准输入 `-`，每次最多 2000 行。可提供 `title,abstract,authors,year,journal,doi,included`。只有用户希望沿用已有判断时才加 `--use-labels`，读取纳入 1、排除 0、待定空白。相同 DOI 且题名相容时合并来源，标签冲突保留待定。导入、检索与筛选均不创建下载任务。
+- **初筛与纳排**　多组 `--include` 同时满足，组内用大写 ` OR ` 分隔同义短语。`--exclude` 标出排除候选，`--rank` 按题名与摘要的 BM25 相关度排序。新规则按参数类型替换，`--reset` 清除旧规则。缺摘要、疑似重复、撤稿提示或冲突看 `flags`。建议 `priority/review/exclude_candidate` 和实际判断 `label` 分开。依据用户的纳排标准逐条核对，使用稳定的 `number`，不要用当前显示顺序推算。理由必填，改回 `undecided` 可撤回判断。导出 CSV 用于 ASReview，JSON 留存检索信息、筛选规则和判断历史。
+- **可选排序**　已有纳入、排除和待定各至少一条时，可给 `screen` 或 `export` 加 `--asreview`。本地模型只接收分词后的题名、摘要及标签位置，返回待定记录的 `asreview_rank`。每轮标注后重新运行即可更新顺序。排序不能代替纳排或作为停止筛选的依据。独立环境安装见[同类项目评估](docs/RESEARCH_PROJECT_COMPARISON.md)。
+
+#### 获取和查阅全文
+
+```text
+kytdl research collect <review_id> --mode free --ids 1,3-4 --json
+kytdl task status <task_id> --json
+kytdl research index --task <task_id> --json
+kytdl research docs --task <task_id> --json
+kytdl research find "dietary recovery" --exact --task <task_id> --json
+kytdl research read <DOI或文件摘要> --pages 3,5-6 --image --tables --save --json
+kytdl research extract --task <task_id> --field "剂量=dose OR mg/kg" --field "时间=duration OR weeks" --tables --limit 3 --save --json
+kytdl research note <DOI或文件摘要> --page 3 --quote "逐字原文" --note "备注或解读" --tag "剂量" --json
+kytdl research notes --task <task_id> --tag "剂量" --query "关键词" --save --json
+```
+
+- **获取**　`collect` 默认对全部已纳入记录创建免费任务。可选 `--mode local`、`--ids`、`--name`、`--output`，每批最多 200 条。撤稿提示、DOI 冲突、缺乏检索信息会中止本次创建。新任务预算为零，已存在任务的授权不变。先查 `list` 或 `screen` 返回的 `task_ids`，避免重复建任务。用 `task status`、`task watch` 和 `inbox` 跟进。
+- **索引**　仅处理已核验文件。可用 `index --library` 或 `index --doi <DOI>`。新论文到达后再运行一次 `index --task <task_id>`，未变的文件会复用索引。用 `--rebuild` 重建页文本。检查 `not_indexed` 中未就绪的任务行和 `skipped` 中的异常文件。`find` 和 `extract` 的 `coverage` 给出已索引篇数、物理页数和文字不足提示，页数包含扫描页。筛选清单、索引、笔记和导出件位于本机 `data/research/` 对应账户目录。保留这些文件及原 PDF，禁止提交或擅自上传。
+- **原文**　`docs` 返回 DOI、SHA-256、可用性及提示，同 DOI 多版本用至少 12 位的唯一文件摘要。页码从 PDF 第一页开始计 1。`read` 默认全部页，`--save` 留存带页码的 Markdown，`--image` 每次最多 10 页，`--tables` 提供表格和坐标。`find` 默认同页含全部词，`--any` 匹配任一词，`--exact` 按分词后短语匹配，用 `--limit` 控制结果数。
+- **信息提取**　`extract` 可改为单篇 DOI 或文件摘要。每个字段支持多个候选词，`--limit` 分别限制每篇每字段的正文片段数和表格单元格数。`candidate` 给出原文、页内字符位置和回看命令。`table_candidate` 同时给出列名、整行、表格坐标和页码。`no_match` 只表示没有命中。遇到扫描页、单位、脚注、跨页表格、统计量或组别，必须回看原图及上下文再使用。这里没有 OCR 或自动生成结论的步骤。
+- **笔记与复核**　`note` 只保存能在指定页逐字定位的引文。可用 `--quote-file 文件名` 或 `--quote-file -`，同页重复时加从 0 开始的 `--start`，区间右端 `end` 不含在内。解读放入 `--note`。查阅 `notes` 可用 `--target` 或 `--task` 限制范围。`extract` 与 `notes` 加 `--save` 写入新 JSON 和 CSV。若出现 `stale`、`skipped`、表格解析错误或来源警告，先处理提示并核对原件，不能把未读到的内容当作阴性结果。
+
 ## 3. 跟踪与交付
 
 ```text

@@ -16,6 +16,7 @@
 | typing_extensions | PSF-2.0 |
 | certifi | MPL-2.0 |
 | olefile | BSD |
+| ASReview 3.1（可选独立环境，见 [源码](https://github.com/asreview/asreview)） | Apache-2.0 |
 
 浏览器不随项目分发：默认使用本机已安装的 Google Chrome 或 Microsoft Edge；两者都没有时，可由 Playwright 官方流程下载 Chromium，适用其供应方条款。
 

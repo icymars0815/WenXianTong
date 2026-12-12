@@ -26,21 +26,25 @@ class MetadataRedirects(HTTPRedirectHandler):
 
 
 def get_json(url):
-    if urlparse(url).netloc not in HOSTS:
+    return json.loads(metadata_bytes(url, "application/json"))
+
+
+def metadata_bytes(url, accept, limit=2_000_000):
+    if urlparse(url).scheme != "https" or urlparse(url).netloc not in HOSTS:
         raise ValueError("unknown metadata host")
     email = re.sub(r"[^\w.@+\-]", "", getattr(_ctx, "email", "") or "")
     agent = "KYTDL/1.0 (mailto:%s)" % email if email else "AbleSciLocalDesk/0.1"
-    request = Request(url, headers={"Accept": "application/json", "User-Agent": agent})
+    request = Request(url, headers={"Accept": accept, "User-Agent": agent})
     try:
         with build_opener(MetadataRedirects()).open(request, timeout=8) as response:
-            data = response.read(2_000_001)
+            data = response.read(limit + 1)
     except HTTPError as exc:
         # Lookup callers use the status code only. Release the response even if they retry.
         exc.close()
         raise
-    if len(data) > 2_000_000:
+    if len(data) > limit:
         raise ValueError("metadata response too large")
-    return json.loads(data)
+    return data
 
 
 def reconstruct_abstract(index):

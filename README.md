@@ -42,6 +42,20 @@ kytdl task export <任务编号> --json
 
 只查本地用 `--mode local`。默认的 `--mode auto` 先查本地和免费来源，再按已有授权处理科研通求助。可用 `--budget 100 --max-reward 20 --no-paid-download` 限定本任务总额、单篇悬赏和付费高速下载。设置额度不会开启 AI 接管。跨任务复用的条目继续按原任务的授权和预算办理。[详细操作与核验方法](AI_GUIDE.md)
 
+## 从检索到原文笔记
+
+已有 PDF 时，可以直接按任务或整个本地库建立全文索引。完成后按关键词查原文，每个命中都带文件摘要、物理页码和回看原图的命令。
+
+```bat
+kytdl research index --library --json
+kytdl research find "fermentation" --limit 5 --json
+kytdl research docs --json
+```
+
+准备新综述时，用 `kytdl research search "检索词" --json` 同时查 OpenAlex 和 PubMed，或用 `kytdl research import 清单.csv --json` 离线导入。筛选清单保留题录来源、筛选理由和修改历史。标记纳入后，`research collect` 可创建只查本地或免费全文的任务。检索、排序和笔记都不会批准积分消费。
+
+默认使用本地全文检索和 PyMuPDF。可选的 ASReview 按已有纳排判断排序，表格提取结果和扫描页仍需回看原图。详见 [筛选、全文和笔记操作](AI_GUIDE.md#研究清单与全文证据) 与 [同类项目评估](docs/RESEARCH_PROJECT_COMPARISON.md)。
+
 ## 查自己的文献库
 
 ```bat

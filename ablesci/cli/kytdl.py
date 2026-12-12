@@ -14,6 +14,7 @@ import sys
 import time
 from pathlib import Path
 
+from ablesci.cli import research
 from ablesci.cli.kytdl_client import ApiError, Client, DEFAULT_BASE, ServiceDown, TOKEN_PATH, WAIT_MAX_SECONDS, wait_until
 
 OK, BUSINESS, DOWN, DENIED, NEEDS = 0, 1, 2, 3, 4
@@ -28,18 +29,21 @@ def clip(text, size):
     return text if len(text) <= size else text[:size - 1] + "…"
 
 
-def render(value, indent=0):
+def render(value, indent=0, *, full=False):
     pad = "  " * indent
     if isinstance(value, dict):
         for key, item in value.items():
             if isinstance(item, (dict, list)) and item:
                 print("%s%s:" % (pad, key))
-                render(item, indent + 1)
+                render(item, indent + 1, full=full)
             else:
                 print("%s%s: %s" % (pad, key, "" if item is None else item))
     elif isinstance(value, list):
         for item in value:
-            if isinstance(item, dict):
+            if full and isinstance(item, dict):
+                render(item, indent, full=True)
+                print()
+            elif isinstance(item, dict):
                 fields = (f"{key}={item_value if key in ('path', 'pdf_absolute_path') else clip(item_value, 60)}"
                           for key, item_value in item.items() if item_value not in (None, "", [], {}))
                 print(f"{pad}- {'  '.join(fields)}")
@@ -161,6 +165,17 @@ def cmd_import(client, args):
     if batch:
         out["next"] = "kytdl wait %s --until awaiting_confirmation,done" % batch
     return out, NEEDS if needs else OK
+
+
+def cmd_research(client, args):
+    body = research.request(args)
+    result = ensure_running(client, probe=lambda: client.post("/api/research", body, timeout=600))
+    if not result.get("ok"):
+        return dict(result, error=result.get("export_error") or "研究操作未完成"), BUSINESS
+    pending = (result.get("skipped") or result.get("stale") or result.get("needs_action") or result.get("not_indexed")
+               or result.get("table_errors") or (result.get("search") or {}).get("warnings")
+               or any(page.get("table_error") for page in result.get("pages", [])))
+    return result, NEEDS if pending else OK
 
 
 def cmd_search(client, args):
@@ -904,6 +919,7 @@ def parser():
     from ablesci.server.app_info import APP_VERSION
     p.add_argument("--version", action="version", version="kytdl " + APP_VERSION)
     sub = p.add_subparsers(dest="command", required=True)
+    research.commands(sub, common, cmd_research)
     sub.add_parser("status", parents=[common]).set_defaults(run=cmd_status)
     s = sub.add_parser("check", parents=[common], help="read-only Crossref/PubMed existence and original citation check; never spends points")
     s.add_argument("target", help="item ID or DOI")
@@ -1089,7 +1105,8 @@ def main(argv=None, client=None):
         if extra:
             render(extra)
     else:
-        render({k: v for k, v in data.items() if k != "ok"})
+        full = args.command == "research" and args.action in ("read", "find", "extract", "notes")
+        render({k: v for k, v in data.items() if k != "ok"}, full=full)
     return code
 
 
