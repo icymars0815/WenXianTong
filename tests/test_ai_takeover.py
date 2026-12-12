@@ -1,5 +1,6 @@
 """AI takeover (2026-11-09, docs/AI_TAKEOVER_20261109.md) and the instance-lock PID-reuse fix.
 Temp data and fakes only; nothing contacts ablesci.com, publishes, spends points or changes the person's settings."""
+import hashlib
 import tempfile
 import unittest
 from datetime import datetime, timedelta
@@ -302,7 +303,6 @@ class AiVerifyTests(PipelineBase):
 
     def setUp(self):
         super().setUp()
-        import hashlib
         from ablesci.server.mcp_api import McpApi
         folder = Path(self.temp.name) / "downloads"
         folder.mkdir(exist_ok=True)
@@ -589,7 +589,8 @@ class RealRun3Tests(unittest.TestCase):
         self.assertEqual("ask", settings.raise_settings_for(dict(prefs, smart_mode=False), "default", 30)["mode"])
 
     def oa_item(self, **v):
-        verification = dict(status="review", primary_dois=["10.1016/j.ijfoodmicro.2025.111436"], title_score=100.0,
+        verification = dict(status="review", sha256=hashlib.sha256(b"fictional OA file").hexdigest(),
+                            primary_dois=["10.1016/j.ijfoodmicro.2025.111436"], title_score=100.0,
                             bibliography=dict(status="unverified", title_status="match", author_status="partial", abstract_status="match"))
         verification.update(v)
         return dict(id="o", doi="10.1016/j.ijfoodmicro.2025.111436", source="import", status="oa_review", pdf="oa/o.pdf",
@@ -598,6 +599,7 @@ class RealRun3Tests(unittest.TestCase):
     def test_free_file_with_matching_doi_and_title_is_kept(self):
         from ablesci.flow.pipeline import oa_auto_keep_ok
         self.assertTrue(oa_auto_keep_ok(self.oa_item()))
+        self.assertFalse(oa_auto_keep_ok(self.oa_item(sha256=None)))
         self.assertFalse(oa_auto_keep_ok(self.oa_item(status="conflict", primary_dois=["10.4014/jmb.2203.03018"])))
         self.assertFalse(oa_auto_keep_ok(self.oa_item(primary_dois=[])))
         # report 2026-11-10 (Macia/Wang): target DOI on the first page + bibliographic title match is enough even when the

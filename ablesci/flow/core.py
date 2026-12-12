@@ -306,7 +306,9 @@ def verify_text_evidence(chunks, expected_title, expected_doi, metadata=None, sh
     result["title_critical_tokens"] = critical
     if critical["conflict"]:
         result["review_blockers"] = ["title_critical_difference"]
-    if doi and doi in primary and score >= title_min:
+    if doi in primary and len(primary) > 1:
+        result.update(status="review", reason="首页有多个不同的 DOI，请核对正文所属 DOI")
+    elif doi and doi in primary and score >= title_min:
         result.update(status="identity_match", reason="首页 DOI 与标题均匹配；完整性和版本仍需核对")
     elif doi and primary and doi not in primary:
         result.update(status="conflict", reason="首页检测到其他 DOI，与目标 DOI 不一致；请 AI 复核")
@@ -375,7 +377,9 @@ def verify_pdf(path, expected_title, expected_doi, metadata=None):
             result.update(title_score=round(score * 100, 1), primary_dois=primary,
                           title_text_order=order, document_kind=document_kind(raw_front),
                           excerpt=front[:1200], sha256=hashlib.sha256(Path(path).read_bytes()).hexdigest())
-            if doi and doi in primary and score >= .90:
+            if doi in primary and len(primary) > 1:
+                result.update(status="review", reason="首页有多个不同的 DOI，请核对正文所属 DOI")
+            elif doi and doi in primary and score >= .90:
                 result.update(status="identity_match", reason="首页 DOI 与标题均匹配；完整性和版本仍需核对")
             elif doi and primary and doi not in primary:
                 result.update(status="conflict", reason="首页检测到其他 DOI，与目标 DOI 不一致；请人工复核")

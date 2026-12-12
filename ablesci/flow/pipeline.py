@@ -265,17 +265,16 @@ def oa_auto_keep_ok(item):
     or the same strong local evidence as local_match_ok."""
     v = item.get("verification") or {}
     b = v.get("bibliography") or {}
-    if review_blockers(v):
+    if (review_blockers(v) or not v.get("sha256") or (item.get("oa_check") or {}).get("file_unavailable")
+            or any(b.get(k) in ("mismatch", "difference") for k in ("status", "title_status", "author_status", "abstract_status"))):
         return False
     target = doi_value(item.get("doi") or "")
     if stage_of(item) != "oa_review":
         return False
     strict = (bool(target) and v.get("status") == "review"
-              and target in {doi_value(d or "") for d in v.get("primary_dois") or []}
-              and (v.get("title_score") or 0) >= pp.TITLE_MIN * 100 and b.get("status") != "mismatch"
-              and b.get("title_status") == "match" and "mismatch" not in (b.get("author_status"), b.get("abstract_status")))
-    # oa files carry no sha256 requirement of their own; reuse the strong-evidence rule with the file's own hash if present
-    return strict or local_match_ok(dict(item, verification=dict(v, sha256=v.get("sha256") or "oa")))
+              and {doi_value(d or "") for d in v.get("primary_dois") or []} == {target}
+              and (v.get("title_score") or 0) >= pp.TITLE_MIN * 100 and b.get("title_status") == "match")
+    return strict or local_match_ok(item)
 
 
 PREPRINT_PREFIXES = ("10.1101/", "10.21203/", "10.2139/ssrn", "10.48550/arxiv", "10.20944/preprints", "10.31219/osf", "10.22541/au",
@@ -341,6 +340,9 @@ def ai_review_task(item, when=None):
     pre = preprint_doi(item)
     if pre:
         hint = "首页 DOI %s 是预印本：内容可能与正式发表版不同，保留前请告诉用户" % pre
+    if stage == "oa_review" and (item.get("oa_check") or {}).get("file_unavailable"):
+        hint = item.get("note") or "免费全文文件无法通过完整性检查"
+        nxt = "请先恢复原 PDF 再核对，或用 kytdl resolve %s request --confirmed 改走求助流程" % item["id"]
     return dict(kind="pending_ai_review", stage=stage, since=item.get("checked_at"), minutes=minutes,
                 escalate=minutes is not None and minutes >= AI_REVIEW_ESCALATE_MINUTES, next=nxt, hint=hint, preprint_doi=pre)
 
@@ -739,9 +741,9 @@ class Pipeline:
         for item in items:
             if item.get("account_id", "default") != self.accounts.active_id or not oa_auto_keep_ok(item):
                 continue
-            self.oa_accept(item["id"])
+            if not self.oa_accept(item["id"], automatic=True):
+                continue
             extra = VERSION_NOTE.get((item.get("oa_check") or {}).get("version") or "", "")
-            self.store.update(item["id"], note="已自动保留免费全文（DOI 与标题一致）" + extra, oa_auto_kept=True)
             notifier = getattr(self, "notifier", None)
             if notifier:
                 try:
@@ -1056,11 +1058,35 @@ class Pipeline:
             raise ValueError("该条目没有待审核的免费全文文件")
         return item
 
-    def oa_accept(self, item_id):
-        """User confirms the open-access file as the answer: the item becomes done (via oa)."""
+    def oa_accept(self, item_id, *, automatic=False):
+        """Accept the reviewed copy only while the file and its evidence still agree."""
+        from ablesci.flow import intake
         item = self._oa_review_item(item_id)
-        self.store.update(item_id, done_via="oa", status="checked", note="已确认保留免费全文文件")
-        self.store.event("已确认保留免费全文文件为完成：" + (item.get("title") or "")[:40])
+        path = intake.completed_pdf_path(self.store, item)
+        with self.store.lock:
+            current = self.store.get(item_id)
+            if (not current or stage_of(current) != "oa_review" or
+                    any(current.get(k) != item.get(k) for k in ("account_id", "doi", "pdf", "verification"))):
+                if automatic:
+                    return False
+                raise ValueError("免费全文任务已变化，请重新核对")
+            if automatic and (not oa_auto_keep_ok(current) or current.get("account_id", "default") != self.accounts.active_id
+                              or not app_settings.ai_takeover(self.store.data.get("preferences"), self.accounts.active_id)):
+                return False
+            check = dict(current.get("oa_check") or {})
+            if path is None:
+                note = "免费全文 PDF 缺失、不可读或与核验记录不符，未保留为完成"
+                if not check.get("file_unavailable"):
+                    self.store.update(item_id, oa_check=dict(check, file_unavailable=True), note=note)
+                if automatic:
+                    return False
+                raise ValueError(note)
+            check.pop("file_unavailable", None)
+            extra = VERSION_NOTE.get(check.get("version") or "", "")
+            note = "已自动保留核对通过的免费全文" + extra if automatic else "已确认保留免费全文文件"
+            self.store.update(item_id, done_via="oa", status="checked", note=note, oa_check=check, oa_auto_kept=automatic)
+        self.store.event(note + "：" + (item.get("title") or "")[:40])
+        return True
 
     def oa_discard(self, item_id):
         """User sends the item to 科研通: the file stays on disk but is listed in oa_rejected_files."""

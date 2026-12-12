@@ -56,7 +56,7 @@ kytdl inbox --json
 先运行 `kytdl result <id> --json` 看目标书目、文件来源、`verification` 和 `review_blockers`。运行 `kytdl text <id> --json` 获取附页码和 PDF 哈希的本地 Markdown。文字不足、排版错序或版本可疑时，运行 `kytdl pages <id> --pages 1,2 --json`，打开返回的原页图核对。默认使用前三页可用内容来确认文献身份。判断完整性或版本时还需查阅原件。
 
 - **科研通应助文件**（`stage=awaiting_decision`）。从读到的 DOI 和标题生成 `kytdl verify <id> --doi <实读DOI> --title-file <UTF-8标题文件> --pages 1 --confirmed --json`。`--title-file -` 从标准输入读取。使用本地 Markdown 证据时加 `--evidence markdown --sha256 <text返回的PDF哈希>`。此处 `--confirmed` 表示 AI 已实际阅读证据。通过后继续跟踪采纳。
-- **免费全文**（`stage=oa_review`）。核对为同一篇且版本符合任务要求时，用 `kytdl resolve <id> keep --confirmed --json`。文件不符或版本不满足要求时，可用 `kytdl resolve <id> request --confirmed --json` 回到求助流程，仍按积分授权处理。
+- **免费全文**（`stage=oa_review`）。首页出现多个不同的 DOI 或摘要有差异时，先核对正文所属 DOI、标题、作者和摘要。核对为同一篇且版本符合任务要求时，用 `kytdl resolve <id> keep --confirmed --json`。保留时会检查 PDF 是否可读，有核验哈希时还会比对文件内容。文件变化后须先恢复原件并重新核对。文件不符或版本不满足要求时，可用 `kytdl resolve <id> request --confirmed --json` 回到求助流程，仍按积分授权处理。
 - **冲突或证据不足。** 用实读书目，保留无法看清或无法确认时的待核验状态。DOI 冲突、关键数字或否定词差异、补充材料、撤稿和版本标记都要单独核查。对同一 DOI 的录用稿或投稿版，看原图后可用 `verify --document-version acceptedVersion` 或 `submittedVersion` 记录，交付时注明。不同 DOI 的预印本需与目标正式版分别确认。扫描件、加密件、损坏文件或明显错件导致 AI 无法作出判断时，向用户说明证据和待决定事项。
 
 ## 5. 书目核实与积分

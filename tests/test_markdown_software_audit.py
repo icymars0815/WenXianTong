@@ -11,8 +11,8 @@ import pymupdf
 from ablesci.papers import metadata, pdf_review
 from ablesci.papers.md_validation import validate_batch, software_pass
 from ablesci.papers.md_challenges import make_cases
-from ablesci.flow.core import compare_metadata
-from ablesci.flow.pipeline import ai_adopt_ok
+from ablesci.flow.core import compare_metadata, verify_pdf
+from ablesci.flow.pipeline import ai_adopt_ok, ai_review_task, oa_auto_keep_ok
 
 DOI = "10.1234/md.fictional"
 TITLE = "Fictional fermentation and dietary recovery"
@@ -42,6 +42,32 @@ class MarkdownAuditTests(unittest.TestCase):
 
     def audit(self, exported, **kw):
         return pdf_review.audit_markdown(exported["path"], kw.pop("title", TITLE), kw.pop("doi", DOI), kw.pop("reference", META), **kw)
+
+    def test_two_distinct_front_page_dois_require_review_even_when_the_target_matches(self):
+        pdf(self.source, "DOI: 10.1234/fictional.other\n" + FRONT)
+        for result in (self.audit(self.export()), verify_pdf(self.source, TITLE, DOI, META)):
+            self.assertEqual({DOI, "10.1234/fictional.other"}, set(result["primary_dois"]))
+            self.assertEqual("review", result["status"])
+            self.assertFalse(software_pass(result, DOI))
+            item = dict(id="two", doi=DOI, source="import", status="oa_review", pdf="oa/two.pdf", verification=result)
+            self.assertFalse(oa_auto_keep_ok(item))
+            self.assertIsNotNone(ai_review_task(item))
+
+    def test_repeated_target_and_doi_in_references_do_not_count_as_conflicts(self):
+        pdf(self.source, FRONT + "\nDOI: " + DOI + "\nReferences\n10.1234/fictional.other")
+        result = self.audit(self.export())
+        self.assertEqual([DOI], result["primary_dois"])
+        self.assertEqual("identity_match", result["status"])
+
+    def test_detected_abstract_difference_survives_the_oa_auto_keep_check(self):
+        other = ("The simulated school building has two tall windows and a roof made of cedar. "
+                 "The brickwork along its outer walls has faded to a soft red in the sunlight.")
+        pdf(self.source, FRONT.replace(ABSTRACT, other))
+        result = self.audit(self.export())
+        self.assertEqual("difference", result["bibliography"]["abstract_status"])
+        item = dict(id="different", doi=DOI, source="import", status="oa_review", pdf="oa/other.pdf", verification=result)
+        self.assertFalse(oa_auto_keep_ok(item))
+        self.assertIsNotNone(ai_review_task(item))
 
     def test_audit_never_parses_the_pdf(self):
         exported = self.export()

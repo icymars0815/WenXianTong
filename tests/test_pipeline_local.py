@@ -1,4 +1,5 @@
 """Local OA work is independent of 科研通 waits; oa_review is non-blocking; session evidence; 已完结 workflow. All mocked."""
+import hashlib
 import json
 import queue
 import tempfile
@@ -10,17 +11,27 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import pymupdf
+
 from ablesci.website.accounts import Accounts
 from ablesci.server.app import make_server
 from ablesci.website.browser_agent import BASE
 from ablesci.flow.core import Store
-from ablesci.flow.pipeline import Pipeline, has_session, next_local_step, next_step, stage_of
+from ablesci.flow import settings
+from ablesci.flow.pipeline import Pipeline, ai_review_task, has_session, next_local_step, next_step, stage_of
 from ablesci.flow.task_states import workflow_state
 
 NOW = datetime(2026, 10, 19, 12, 0, tzinfo=timezone.utc)
-PDF = b"%PDF-1.7\n" + b"x" * 100
 URL = BASE + "/assist/detail?id=ABC"
 MATCH = dict(status="identity_match", sha256="x", bibliography=dict(status="match"))
+
+
+def write_pdf(path, title="A fictional paper"):
+    path.parent.mkdir(exist_ok=True)
+    with pymupdf.open() as doc:
+        doc.new_page().insert_text((40, 60), title)
+        doc.save(path)
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def local(name="l", **fields):
@@ -172,9 +183,11 @@ class OaReviewTests(unittest.TestCase):
 
     def download_non_match(self, status="title_mismatch"):
         def run(doi, dest, email="", **kwargs):
-            Path(dest).write_bytes(PDF)
+            write_pdf(Path(dest))
             return dict(status="downloaded", oa_status="gold", source="OpenAlex", attempts=[])
-        with patch("ablesci.papers.oa_fetch.fetch_open_access", run), patch("ablesci.flow.pipeline.verify_with_metadata", lambda *a, **k: dict(status=status, reason="mock", sha256="x")):
+        def verify(path, *args, **kwargs):
+            return dict(status=status, reason="mock", sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        with patch("ablesci.papers.oa_fetch.fetch_open_access", run), patch("ablesci.flow.pipeline.verify_with_metadata", verify):
             self.pipeline.oa_run(self.item)
 
     def test_non_match_is_oa_review_not_attention(self):
@@ -203,6 +216,36 @@ class OaReviewTests(unittest.TestCase):
         self.assertEqual("done", workflow_state(item))
         with self.assertRaises(ValueError):
             self.pipeline.oa_accept(self.item)
+
+    def test_changed_or_missing_copy_stays_under_review_without_blocking_another_paper(self):
+        self.store.update_preferences(**settings.smart_on({}, "default", dict(settings.DEFAULTS)))
+        ids = []
+        for name in ("changed", "missing", "original"):
+            doi = "10.1234/fictional." + name
+            path = self.store.root / "oa" / (name + ".pdf")
+            digest = write_pdf(path)
+            v = dict(status="review", sha256=digest, primary_dois=[doi], title_score=100,
+                     bibliography=dict(status="unverified", title_status="match"))
+            ids.append(self.store.add(name, doi, status="oa_review", pdf=f"oa/{name}.pdf", verification=v))
+        changed, missing, original = ids
+        path = self.store.root / "oa/changed.pdf"
+        saved = path.read_bytes()
+        write_pdf(path, "A different fictional article")
+        (self.store.root / "oa/missing.pdf").unlink()
+        self.assertEqual([original], self.pipeline.ai_auto_keep_oa())
+        self.assertEqual([], self.pipeline.ai_auto_keep_oa())
+        self.assertTrue(self.store.get(original)["oa_auto_kept"])
+        for iid in (changed, missing):
+            item = self.store.get(iid)
+            self.assertEqual("oa_review", stage_of(item))
+            self.assertFalse(item.get("library_archive_pending"))
+            self.assertIn("未保留", ai_review_task(item)["hint"])
+            with self.assertRaisesRegex(ValueError, "核验记录"):
+                self.pipeline.oa_accept(iid)
+        path.write_bytes(saved)
+        self.pipeline.oa_accept(changed)
+        self.assertEqual("done", stage_of(self.store.get(changed)))
+        self.assertNotIn("file_unavailable", self.store.get(changed)["oa_check"])
 
     def test_discard_keeps_file_and_proceeds_to_site(self):
         self.download_non_match()
@@ -342,7 +385,9 @@ class ApiTests(unittest.TestCase):
         first = store.add("One", "10.1/one", account_id="default", request_confirmed=True)
         second = store.add("Two", "10.1/two", account_id="default", request_confirmed=True)
         for item_id in (first, second):
-            store.update(item_id, status="oa_review", pdf="oa/%s.pdf" % item_id, verification=dict(status="review"), oa_check=dict(status="downloaded"))
+            relative = "oa/%s.pdf" % item_id
+            digest = write_pdf(store.root / relative)
+            store.update(item_id, status="oa_review", pdf=relative, verification=dict(status="review", sha256=digest), oa_check=dict(status="downloaded"))
         self.assertEqual("oa_review", {i["id"]: i for i in self.state()["items"]}[first]["stage"])
         self.post("oa-accept", {"id": first}, 400)                                           # needs explicit confirmation
         self.post("oa-accept", {"id": first, "confirmed": True})
