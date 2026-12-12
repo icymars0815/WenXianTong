@@ -1,5 +1,11 @@
 # 更新记录
 
+## 1.10.0 — 2026-12-12
+
+- 新增可选的 [Codex 文献通技能](ablesci/cli/skills/wenxiantong/SKILL.md)。用 `kytdl addons install codex` 安装，`kytdl addons list codex --json` 核对状态。OCR 和 ASReview 可按需单独安装。
+- `kytdl get 清单.txt --brief --no-wait --json` 可直接建立持久任务，返回 `task_id`、论文状态、预算和 `next_actions`。用 `task status` 或 `task watch` 继续跟进。
+- 免费全文查询或发布前书目核验遇到临时网络故障时，后台分别等待 1 分钟、2 分钟再试。任务会显示下次重查时间。无法确认免费来源时暂停自动求助，避免重复提交或误花积分。
+
 ## 1.9.0 — 2026-12-12
 
 - 新增 `research ocr` 和 `index --ocr`，可本地识别扫描文字、保留页内坐标和置信度，区分原始文字层与 OCR 笔记。未核验的本地 PDF 可直接预览。
