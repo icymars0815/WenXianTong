@@ -406,21 +406,29 @@ class McpApi:
     # ---- results ----
     def do_result(self, body):
         item = self.item(body.get("id"))
-        path = self.pdf_path(item)
+        stage = stage_of(item)
+        path = intake.completed_pdf_path(self.store, item) if stage == "done" else self.pdf_path(item)
+        try:
+            size = path.stat().st_size if path else 0
+        except OSError:
+            path, size = None, 0
         v = item.get("verification") or {}
         b = v.get("bibliography") or {}
         retraction = v.get("retraction") or (item.get("metadata") or {}).get("retraction") or {}
         check = item.get("oa_check") or {}
-        stage = stage_of(item)
-        automatic_pending = (app_settings.ai_takeover(self.store.snapshot().get("preferences", {}), self.accounts.active_id)
+        snapshot = self.store.snapshot()
+        acquisition = acquisition_state(item, account_publish_gate(snapshot, self.accounts.active_id))
+        if stage == "done" and item.get("pdf") and path is None:
+            acquisition = dict(code="file_unavailable", label="PDF 缺失、不可读或与核验记录不符")
+        automatic_pending = (app_settings.ai_takeover(snapshot.get("preferences", {}), self.accounts.active_id)
                              and stage in ("awaiting_decision", "oa_review") and ai_review_task(item) is None)
         result = dict(
             id=item["id"], title=item.get("title", ""), doi=item.get("doi", ""), stage=stage, has_pdf=path is not None,
             automatic_pending=automatic_pending,
             reference_check=item.get("reference_check"),
-            acquisition=acquisition_state(item, account_publish_gate(self.store.snapshot(), self.accounts.active_id)),
+            acquisition=acquisition,
             local_path=str(path) if path else "", original_filename=item.get("original_filename", ""), local_filename=item.get("local_filename", "") or (path.name if path else ""),
-            size_bytes=path.stat().st_size if path else 0,
+            size_bytes=size,
             verification=dict({k: v.get(k) for k in ("status", "reason", "title_score", "primary_dois", "pages", "title_text_order", "title_critical_tokens", "document_kind", "review_blockers", "version_marker", "verified_from", "markdown_path", "manifest_path", "markdown_sha256")},
                               bibliography={k: b.get(k) for k in ("status", "sources", "title_status", "author_status", "abstract_status", "abstract_score", "matched_authors", "missing_authors")}),
             retraction=dict(retracted=retraction.get("retracted"), updates=(retraction.get("updates") or [])[:5], source=retraction.get("source")),

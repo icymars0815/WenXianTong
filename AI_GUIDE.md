@@ -42,7 +42,7 @@ kytdl inbox --json
 | `needs_points` | 查积分预览。出现 `daily_cap_reached` 时按下文询问用户。 |
 | `needs_person` | 看 `reason` 和 `note`。提高最低悬赏、书目未核实、网站状态不确定须分别处理。 |
 | `download_failed` | 用 `kytdl retry <id> --json` 重新下载已有应助。付费高速重试仍受当前积分保留值和每日上限约束。连续两次仍失败时向用户说明。 |
-| `file_unavailable` | 旧任务的 PDF 已无法交付，用 `get` 重新获取该条文献。 |
+| `file_unavailable` | 任务已完结，但 PDF 缺失、不可读或与核验时的哈希不一致。用 `get` 重新获取该条文献。 |
 | `not_requested` | 看 `note`，报告该篇未进入求助。 |
 
 `kytdl status --json` 的 `publish_gate` 显示发布是否被待处理应助暂停。一个账户可以有多条尚未收到应助的求助。收到应助后，须处理完该账户所有已收到的应助才能继续发布，积分余额不影响这项规则。

@@ -19,6 +19,8 @@ from ablesci.cli.kytdl_client import ApiError, Client, DEFAULT_BASE, ServiceDown
 OK, BUSINESS, DOWN, DENIED, NEEDS = 0, 1, 2, 3, 4
 BINARY_IMPORTS = (".docx", ".doc", ".csv")
 LOCAL_LOOKUP_HINT = "没有 DOI 的条目可用 kytdl library find --title 查找候选。补充 DOI 或完整标题和作者后重试。"
+FILE_UNAVAILABLE = "任务已完结，但 PDF 缺失、不可读或与核验记录不符。"
+RECOVER_PDF = "用 kytdl get 重新获取该条文献。"
 
 
 def clip(text, size):
@@ -253,6 +255,8 @@ def cmd_result(client, args):
         return dict(reply, ok=True, pending=True, next="kytdl watch %s --json" % args.id), OK
     if reply.get("stage") == "attention":
         return dict(reply, ok=False, pending=False, error="条目需要处理，请查看 kytdl status", next="kytdl status --json"), BUSINESS
+    if reply.get("stage") == "done" and not reply.get("local_path"):
+        return dict(reply, ok=False, pending=False, error=FILE_UNAVAILABLE, next=RECOVER_PDF), BUSINESS
     return dict(reply, ok=reply["has_pdf"], pending=False), OK if reply["has_pdf"] else BUSINESS
 
 
@@ -426,6 +430,7 @@ def get_row(item, batch, first_decision, now, auto=0):
 
 
 NEXT_FOR = {
+    "file_unavailable": RECOVER_PDF,
     "needs_points": "kytdl confirm {batch} 看预览 -> 告诉用户要花多少积分 -> 同意后加 --confirmed",
     "needs_check": "kytdl text {id} --json 读取本地 Markdown，有疑点 kytdl pages {id} 看首页图；先检查 result 的 review_blockers；科研通文件: kytdl verify {id} --doi ... --title-file ... --confirmed（Markdown 证据需 --evidence markdown --sha256 ...）；"
                    "免费全文: AI 自己比对首页的标题/作者，是同一篇就 kytdl resolve {id} keep --confirmed，不是就 request --confirmed",
@@ -433,6 +438,8 @@ NEXT_FOR = {
     "download_failed": "kytdl retry {id}（AI 直接重试；同一文件高速费只扣一次）；连续 2 次仍失败再把 note 告诉用户",
 }
 FINAL_OK = ("done", "not_requested")
+NEEDS_ACTION = ("needs_points", "needs_check", "needs_person", "download_failed",
+                "reference_mismatch", "file_unavailable", "needs_reference")
 
 
 def takeover_auto(st):
@@ -451,6 +458,10 @@ def paper_event(item, status, batch_id):
             ev["site_min_reward"] = check["min_reward"]
     if status in NEXT_FOR:
         ev["next"] = NEXT_FOR[status].format(batch=batch_id or item.get("batch_id") or "<batch>", id=item["id"])
+    if status == "done" and item.get("_delivery"):
+        ev["path"] = item["_delivery"]["path"]
+        if item["_delivery"].get("version"):
+            ev["version"] = item["_delivery"]["version"]
     if item.get("_spending_request"):
         ev.update(item["_spending_request"], reason="daily_cap_reached", next=item["_spending_request"]["next"])
     return ev
@@ -460,6 +471,7 @@ def track(client, target, timeout, emit, interval=3, auto=None):
     """Follow every paper of `target` (a batch id or one paper id) until each one is final or `timeout` seconds pass.
     emit(event) is called once per status change. Returns (rows, finished, batch_id); rows = [(item, status, final)]."""
     first_decision, last, ids, batch_id = {}, {}, None, None
+    deliveries = {}
     start = time.monotonic()
     while True:
         st = client.state()
@@ -475,11 +487,11 @@ def track(client, target, timeout, emit, interval=3, auto=None):
                 raise ValueError("未找到批次或条目：" + target)
         items = {i["id"]: i for i in st["items"] if i["id"] in ids}
         now = time.monotonic()
-        rows = []
+        states = []
         for iid in ids:
             item = items.get(iid)
             if not item:
-                continue
+                raise ValueError("跟踪的条目已不可见，请核对当前账户和批次：" + iid)
             batch = batches.get(batch_id or item.get("batch_id") or "")
             status, final = get_row(item, batch, first_decision, now, auto_now)
             from ablesci.flow.settings import daily_cap_task
@@ -487,17 +499,34 @@ def track(client, target, timeout, emit, interval=3, auto=None):
             if task and task.get("id") == iid:
                 item = dict(item, _spending_request=task)
                 status, final = "needs_points", True
+            states.append((item, status, final))
+
+        finished = bool(states) and all(final for _, _, final in states)
+        ending = finished or now - start >= timeout
+        rows = []
+        for item, status, final in states:
+            iid = item["id"]
+            if status == "done":
+                # Check at first delivery and again before the batch summary, not on every poll.
+                if ending or iid not in deliveries:
+                    deliveries[iid] = get_result_row(client, item, status)
+                delivery = deliveries[iid]
+                status = delivery["status"]
+                item = dict(item, _delivery=delivery)
+                if status == "file_unavailable":
+                    item["note"] = delivery["note"]
+            else:
+                deliveries.pop(iid, None)
             rows.append((item, status, final))
             # a new note with the same status is news too (real 2026-11-10: "lookup returned empty, retry in 5 min"
             # kept the paper `queued`, so nothing was reported until the user asked)
-            key = (status, item.get("note") or "", (task or {}).get("key"))
+            key = (status, item.get("note") or "", (item.get("_spending_request") or {}).get("key"),
+                   (item.get("_delivery") or {}).get("path"))
             if last.get(iid) != key:
                 last[iid] = key
                 emit(paper_event(item, status, batch_id))
-        if rows and all(final for _, _, final in rows):
-            return rows, True, batch_id
-        if now - start >= timeout:
-            return rows, False, batch_id
+        if ending:
+            return rows, finished, batch_id
         time.sleep(interval)
 
 
@@ -508,6 +537,8 @@ def event_line(ev, as_json):
         text = "%s  %-14s %s  %s" % (ev["time"], ev["status"], ev["id"], ev["title"])
         if ev.get("note"):
             text += "  | " + ev["note"]
+        if ev.get("path"):
+            text += "\n    " + ev["path"]
         if ev.get("next"):
             text += "\n    next: " + ev["next"]
         return text
@@ -525,16 +556,7 @@ def cmd_watch(client, args):
     """Event stream for an AI harness: one line per change (JSON with --json) until every paper is final.
     Run it in the background; each line is a chance to act (an error has `next`; a finished paper has `path`)."""
     timeout = max(5, min(args.timeout, 6 * 3600))
-    emit = stream(args)
-
-    def emit_with_path(ev):
-        if ev.get("status") == "done":
-            try:
-                ev["path"] = client.post("/api/mcp/result", {"id": ev["id"]}).get("local_path", "")
-            except (ApiError, ServiceDown):
-                pass
-        emit(ev)
-    rows, finished, batch_id = track(client, args.id, timeout, emit_with_path, interval=max(2, args.interval))
+    rows, finished, batch_id = track(client, args.id, timeout, stream(args), interval=max(2, args.interval))
     counts = {}
     for _, status, _ in rows:
         counts[status] = counts.get(status, 0) + 1
@@ -560,7 +582,7 @@ def get_result_row(client, item, status):
             if result.get("version"):
                 row["version"] = result["version"]
         else:
-            row.update(status="file_unavailable", note="原任务已完结，但已找不到 PDF。")
+            row.update(status="file_unavailable", note=FILE_UNAVAILABLE)
     if item.get("_spending_request"):
         row.update(item["_spending_request"], reason="daily_cap_reached")
     return row
@@ -584,26 +606,26 @@ def cmd_get(client, args):
             status, _ = get_row(item, batch, {}, time.monotonic())
             out.append(get_result_row(client, item, status))
     if args.no_wait and batch_id:
-        result = dict(ok=not (conflicts or reviews), batch_id=batch_id, count=reply.get("count"), skipped_duplicates=skipped,
+        needs = any(r["status"] in NEEDS_ACTION for r in out)
+        result = dict(ok=not needs, batch_id=batch_id, count=reply.get("count"), skipped_duplicates=skipped,
                       next="kytdl watch %s --json（后台运行：每有变化输出一行；出错的行带 next）" % batch_id)
         if out:
             result["papers"] = out
         if reply.get("needs_local_identity"):
             result["local_lookup_hint"] = LOCAL_LOOKUP_HINT
-        return result, NEEDS if conflicts or reviews else OK
+        return result, NEEDS if needs else OK
     if batch_id:
         wait = max(5, min(args.wait, WAIT_MAX_SECONDS))
         rows, _, _ = track(client, batch_id, wait, stream(args, sys.stderr), auto=takeover_auto(st))
-        out.extend(get_result_row(client, item, status) for item, status, _ in rows)
-    need = [r for r in out if r["status"] in ("needs_points", "needs_check", "needs_person", "download_failed",
-                                            "reference_mismatch", "file_unavailable", "needs_reference")]
+        out.extend(item.get("_delivery") or get_result_row(client, item, status) for item, status, _ in rows)
+    need = [r for r in out if r["status"] in NEEDS_ACTION]
     hints = []
     if conflicts:
         hints.append("请核对文献标题和 DOI 后重新获取对应条目。")
     if reply.get("needs_local_identity"):
         hints.append(LOCAL_LOOKUP_HINT)
     if any(r["status"] == "file_unavailable" for r in out):
-        hints.append("用 kytdl get 重新获取 PDF 缺失的条目。")
+        hints.append(RECOVER_PDF)
     if any(r["status"] == "download_failed" for r in out):
         hints.append("download_failed：已有人应助但下载中断，运行 kytdl retry <id> 重试；连续 2 次仍失败再告诉用户")
     if any(r.get("reason") == "daily_cap_reached" for r in out):

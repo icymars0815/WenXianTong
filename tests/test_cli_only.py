@@ -259,6 +259,45 @@ class WatchTests(unittest.TestCase):
         notes = [e.get("note") for e in map(json.loads, out.getvalue().splitlines()) if e.get("id") == "b"]
         self.assertIn("lookup returned empty, retry in 5 minutes", notes)
 
+    def test_watch_rechecks_early_delivery_when_the_last_paper_finishes(self):
+        client = self.SteppingClient([self.snap("done", "queued"), self.snap("done", "submitted"),
+                                      self.snap("done", "done")])
+        client.post = unittest.mock.Mock(side_effect=[dict(local_path="first.pdf"), dict(local_path=""),
+                                                      dict(local_path="last.pdf")])
+        with contextlib.redirect_stdout(io.StringIO()) as out, unittest.mock.patch("time.sleep"):
+            code = kytdl.main(["watch", "b1", "--json"], client)
+        lines = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(["done", "file_unavailable"], [e["status"] for e in lines if e.get("id") == "a"])
+        self.assertEqual((4, ["a"], {"done": 1, "file_unavailable": 1}),
+                         (code, lines[-1]["needs"], lines[-1]["counts"]))
+        self.assertEqual(3, client.post.call_count)
+
+    def test_watch_cannot_report_success_when_the_result_service_stops(self):
+        client = self.SteppingClient([self.snap("done", "done")])
+        client.post = unittest.mock.Mock(side_effect=ServiceDown("offline"))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = kytdl.main(["watch", "b1", "--json"], client)
+        self.assertEqual(2, code)
+        self.assertEqual("service_not_running", json.loads(out.getvalue())["reason"])
+
+    def test_watch_does_not_silently_drop_a_disappearing_paper(self):
+        last = self.snap("done", "queued")
+        last["items"].pop()
+        client = self.SteppingClient([self.snap("queued", "queued"), last])
+        with contextlib.redirect_stdout(io.StringIO()) as out, unittest.mock.patch("time.sleep"):
+            code = kytdl.main(["watch", "b1", "--json"], client)
+        self.assertEqual(1, code)
+        self.assertIn("不可见", json.loads(out.getvalue().splitlines()[-1])["error"])
+
+    def test_get_no_wait_keeps_existing_items_that_need_attention(self):
+        client = self.SteppingClient([self.snap("attention", "queued")])
+        with unittest.mock.patch.object(kytdl, "import_source", return_value=dict(batch_id="new", existing_item_ids=["a"], count=1)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            code = kytdl.main(["get", "10.1234/fictional", "--no-wait", "--json"], client)
+        reply = json.loads(out.getvalue())
+        self.assertEqual((4, False, "new", "needs_person"),
+                         (code, reply["ok"], reply["batch_id"], reply["papers"][0]["status"]))
+
     def test_get_no_wait_returns_the_batch_at_once(self):
         client = self.SteppingClient([self.snap("queued", "queued")])
         out = io.StringIO()

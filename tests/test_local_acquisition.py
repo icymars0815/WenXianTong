@@ -57,6 +57,50 @@ class LocalAcquisitionTests(unittest.TestCase):
             code = kytdl.main(["get", str(source), *flags, "--json"], self.client)
         return code, json.loads(stdout.getvalue())
 
+    def run_cli(self, *args):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            code = kytdl.main([*args, "--json"], self.client)
+        return code, [json.loads(line) for line in output.getvalue().splitlines()]
+
+    def test_result_and_watch_validate_the_completed_pdf_before_delivery(self):
+        record = self.record()
+        iid = self.store.add(TITLE, DOI, **{k: v for k, v in record.items() if k not in {"id", "title", "doi", "source"}})
+        path = self.store.root / record["pdf"]
+        original = path.read_bytes()
+        replacement = self.record(doi=MISSING_DOI, filename="other.pdf")
+        other = (self.store.root / replacement["pdf"]).read_bytes()
+        before = self.store.get(iid)
+        for data in (other, b"%PDF- damaged", None):
+            with self.subTest(size=len(data) if data else None):
+                if data is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(data)
+                code, (result,) = self.run_cli("result", iid)
+                self.assertNotEqual(0, code)
+                self.assertFalse(result["has_pdf"])
+                self.assertFalse(result["local_path"])
+                self.assertEqual("file_unavailable", result["acquisition"]["code"])
+                code, (event, summary) = self.run_cli("watch", iid)
+                self.assertEqual((4, "file_unavailable", "needs_attention"), (code, event["status"], summary["event"]))
+                self.assertNotIn("path", event)
+                self.assertIn("kytdl get", event["next"])
+                self.assertEqual({"file_unavailable": 1}, summary["counts"])
+                self.assertEqual([iid], summary["needs"])
+                self.assertFalse(summary["all_done"])
+                self.assertEqual(before, self.store.get(iid))
+        path.write_bytes(original)
+        code, (event, summary) = self.run_cli("watch", iid)
+        self.assertEqual((0, "done", True), (code, event["status"], summary["all_done"]))
+        self.assertTrue(path.samefile(event["path"]))
+
+    def test_closed_request_without_a_file_is_not_a_delivery(self):
+        iid = self.store.add(TITLE, DOI, source="website", account_id="default", owned=True,
+                             website_status="已完结", assist_url=URL)
+        code, (event, summary) = self.run_cli("watch", iid)
+        self.assertEqual((4, "file_unavailable", False), (code, event["status"], summary["all_done"]))
+        self.assertNotIn("path", event)
+
     def test_single_get_and_oa_hit_return_path_without_online_work_or_queue(self):
         expected = self.archive()
         before = self.store.snapshot()

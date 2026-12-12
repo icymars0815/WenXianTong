@@ -86,27 +86,29 @@ def local_results(store, records):
     return outcomes
 
 
-def _completed_pdf(store, item):
+def completed_pdf_path(store, item):
+    """Return a readable completed PDF, checking the original digest when recorded."""
     relative = item.get("pdf")
-    if not relative:
-        return False
+    if not isinstance(relative, str) or not relative:
+        return None
     try:
         path = (store.root / relative).resolve()
         if not path.is_relative_to(store.root.resolve()) or not path.is_file():
-            return False
+            return None
         with pymupdf.open(path) as document:
             if not document.is_pdf or not document.page_count or document.needs_pass or document.is_repaired:
-                return False
+                return None
         expected = (item.get("verification") or {}).get("sha256")
         if isinstance(expected, str) and expected:
             digest = hashlib.sha256()
             with path.open("rb") as handle:
                 for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                     digest.update(chunk)
-            return digest.hexdigest() == expected.lower()
-        return True
+            if digest.hexdigest() != expected.lower():
+                return None
+        return path
     except (OSError, RuntimeError, ValueError):
-        return False
+        return None
 
 
 def queue_record(store, record, account_id, batch_id=None):
@@ -122,7 +124,7 @@ def queue_record(store, record, account_id, batch_id=None):
                 title_only.append(item["id"])
                 continue
             completed = stage_of(item) == "done"
-            if completed and not _completed_pdf(store, item):
+            if completed and not completed_pdf_path(store, item):
                 unavailable.append(item["id"])
                 continue
             conflict = _reference_conflict(title, doi, item.get("title"))
