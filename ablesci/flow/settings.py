@@ -190,13 +190,13 @@ def balance_reserve_block(data, account_id, key, amount, *, balance=None, reserv
     """Factor open paid actions into the reserve floor while holding the Store lock."""
     account = _account_metrics(data, account_id)
     balances = [value for value in (balance, account.get("points")) if _is_int(value)]
+    if reserve is None:
+        reserve = pp.raise_settings(data.get("preferences", {}))["reserve"]
     if not balances:
-        return ""
+        return "余额未知，无法核对保留的 %d 积分，请先同步积分" % reserve if reserve else ""
     available = min(balances)
     reserved = sum(entry["point"] for other, entry in _pending_spends(account).items()
                    if other != key and not entry.get("balance_covered"))
-    if reserve is None:
-        reserve = pp.raise_settings(data.get("preferences", {}))["reserve"]
     if available - reserved - amount < reserve:
         return "余额 %d 积分，待核实 %d 积分，本次 %d 积分会低于保留的 %d 积分" % (available, reserved, amount, reserve)
     return ""
@@ -347,7 +347,7 @@ def daily_cap_task(prefs, account, items=(), when=None):
     usage = "今日已花费 %d 积分" % spent
     if pending_points:
         usage += "，另有 %d 积分待核实" % pending_points
-    prompt = "%s，上限 %d 积分%s。是否同意将今日上限调到 %d 积分并继续？" % (
+    prompt = "%s，上限 %d 积分%s。是否同意将每日上限调到 %d 积分并继续？新上限以后每天也会生效。" % (
         usage, cfg["daily_cap"], "，下一笔需要 %d 积分" % amount if item and amount else "", proposed)
     if command is None:
         prompt = "%s，下一笔 %d 积分将超过可设置的最高上限 %d。请问后续任务如何安排？" % (usage, amount, CAP_RANGE[1])

@@ -13,6 +13,7 @@ from ablesci.cli import kytdl
 from ablesci.system import runtime_paths
 from ablesci.server.app import make_server
 from ablesci.cli.kytdl_client import Client, ServiceDown
+from tests.helpers import add_batch, start, stop
 
 
 class TokenFileTests(unittest.TestCase):
@@ -122,6 +123,79 @@ class CommandTests(unittest.TestCase):
         for package in ("mcp", "pystray", "pillow"):
             self.assertNotIn(package + ">", requirements)
             self.assertNotIn(package + "=", requirements)
+
+
+class SpendingCommandTests(unittest.TestCase):
+    """Check CLI arguments against the actual preview and confirmation routes, without a website worker."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.server = start(folder.name, permission=True)
+        self.addCleanup(stop, self.server)
+        self.server.monitor.close()
+        self.server.pipeline.close()
+        self.server.pipeline.thread.join(timeout=2)
+        self.store = self.server.store
+        self.client = Client(f"http://127.0.0.1:{self.server.server_port}", self.store.root / ".token")
+
+    def run_cli(self, *args):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = kytdl.main([*args, "--json"], self.client)
+        return code, json.loads(out.getvalue())
+
+    def test_zero_daily_cap_cannot_enable_or_expand_takeover(self):
+        before = self.store.snapshot()["preferences"]
+        for flags in ([], ["--confirmed"]):
+            code, result = self.run_cli("ai", "on", "--daily-cap", "0", *flags)
+            self.assertEqual(1, code)
+            self.assertIn("每日", result["error"])
+            self.assertNotIn("rules", result)
+            self.assertEqual(before, self.store.snapshot()["preferences"])
+
+    def test_blank_selection_and_unmatched_override_never_confirm_the_batch(self):
+        first, second = add_batch(self.server, count=2)
+        for flags in (["--ids", ""], ["--ids", ","], ["--ids", first + ","],
+                      ["--reward", "missing=10"], ["--ids", first, "--reward", second + "=20"],
+                      ["--reward", "0"], ["--reward", "10", "--reward", "80"]):
+            with self.subTest(flags=flags):
+                code, result = self.run_cli("confirm", "B1", *flags, "--confirmed")
+                self.assertEqual((1, False), (code, result["ok"]))
+                self.assertFalse(any(self.store.get(i)["request_confirmed"] for i in (first, second)))
+
+    def test_uniform_reward_overrides_previous_reward_only_on_recommended_rows(self):
+        first, second, excluded = add_batch(self.server)
+        self.store.update(first, request_reward=80)
+        self.store.update(excluded, oa_check=dict(status="found"))
+        args = ("confirm", "B1", "--reward", "10")
+        code, preview = self.run_cli(*args)
+        self.assertEqual((1, 20), (code, preview["estimated_points"]))
+        self.assertEqual({first: 10, second: 10}, {r["id"]: r["reward"] for r in preview["papers"]})
+        self.assertFalse(self.store.get(first)["request_confirmed"])
+        code, done = self.run_cli(*args, "--confirmed")
+        self.assertEqual((0, 2, 20), (code, done["confirmed"], done["estimated_points"]))
+        self.assertEqual([10, 10], [self.store.get(i)["request_reward"] for i in (first, second)])
+        self.assertFalse(self.store.get(excluded)["request_confirmed"])
+
+    def test_item_overrides_take_priority_with_or_without_explicit_selection(self):
+        first, second = add_batch(self.server, count=2)
+        for selection in ([], ["--ids", first + ", " + second]):
+            for amounts in (["20", second + "=30"], [second + "=30", "20"]):
+                code, preview = self.run_cli("confirm", "B1", *selection, "--reward", amounts[0], "--reward", amounts[1])
+                self.assertEqual((1, 50), (code, preview["estimated_points"]))
+                self.assertEqual({first: 20, second: 30}, {r["id"]: r["reward"] for r in preview["papers"]})
+
+    def test_wrong_paper_reward_does_not_requeue_or_reuse_the_old_amount(self):
+        first, second = add_batch(self.server, count=2)
+        self.store.update(first, request_confirmed=True, request_reward=80, status="attention",
+                          publish_check=dict(kind="min_reward_raised", min_reward=100))
+        before = self.store.get(first)
+        code, _ = self.run_cli("confirm", first, "--reward", second + "=10", "--confirmed")
+        self.assertEqual(1, code)
+        self.assertEqual(before, self.store.get(first))
+        code, result = self.run_cli("confirm", first, "--reward", "100", "--confirmed")
+        self.assertEqual((0, 100), (code, result["estimated_points"]))
+        self.assertEqual(100, self.store.get(first)["request_reward"])
 
 
 class WatchTests(unittest.TestCase):

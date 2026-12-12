@@ -14,7 +14,7 @@ from ablesci.website.accounts import Accounts
 from ablesci.server.app import make_server
 from ablesci.server.api_items import route_item_reset_publish
 from ablesci.website.browser_agent import BASE, BrowserAgent
-from ablesci.flow import settings
+from ablesci.flow import intake, settings
 from ablesci.flow.core import Store
 from ablesci.flow.pipeline import stage_of, next_step
 from ablesci.website.rejection_policy import (REJECTION_RULES_VERSION, manual_reason, reject_rules, rejection_decision, user_doi)
@@ -148,6 +148,60 @@ class PublishPointsTests(PublishBase):
 
     def account(self):
         return self.store.snapshot()["account_metrics"]["default"]
+
+    def test_unknown_balance_cannot_bypass_a_positive_reserve(self):
+        self.store.update_preferences(**settings.smart_on({}, "default", dict(settings.DEFAULTS)))
+        self.store.update_account("default", points=None)
+        self.agent.read_points = lambda: None
+        item_id = self.item(request_reward=10, request_confirmed=True)
+        self.script(response=dict(code=0))
+        self.assertIn("余额未知", self.run_publish(item_id))
+        self.assertStopped(item_id, "reserve_points")
+        self.assertIn("余额未知", settings.balance_reserve_block(self.store.snapshot(), "default", "new", 10))
+        self.assertEqual((0, 0), (settings.spent_today(self.account()), settings.pending_today(self.account())))
+
+    def test_lowered_auto_limit_is_rechecked_after_filling_the_form(self):
+        self.store.update_preferences(**settings.smart_on({}, "default", dict(settings.DEFAULTS, auto_confirm_max=30)))
+        item_id = self.item(request_reward=10, request_confirmed=True)
+        self.script(text=lookup_text(minimum=30), response=dict(code=0))
+        box = self.page.el["#Assist-point"]
+        fill = box.fill
+
+        def lower_limit(value):
+            fill(value)
+            self.store.update_preferences(smart_config=dict(settings.DEFAULTS, auto_confirm_max=0))
+
+        box.fill = lower_limit
+        self.assertIn("超过自动接受上限", self.run_publish(item_id))
+        self.assertEqual(0, self.page.submit.clicks)
+        self.assertIsNone(self.store.get(item_id).get("publish_action"))
+        self.assertEqual((0, 0), (settings.spent_today(self.account()), settings.pending_today(self.account())))
+
+    def test_reconfirmed_lower_reward_invalidates_the_open_form(self):
+        item_id = self.item(request_reward=30, request_confirmed=True)
+        self.script(response=dict(code=0))
+        box = self.page.el["#Assist-point"]
+        fill = box.fill
+
+        def lower_reward(value):
+            fill(value)
+            self.store.update(item_id, request_reward=10)
+
+        box.fill = lower_reward
+        self.assertIn("授权已变更", self.run_publish(item_id))
+        self.assertEqual(0, self.page.submit.clicks)
+        self.assertEqual(10, self.store.get(item_id)["request_reward"])
+        self.assertEqual((0, 0), (settings.spent_today(self.account()), settings.pending_today(self.account())))
+
+    def test_stale_requeue_cannot_change_an_in_flight_publication(self):
+        item_id = self.item(request_reward=10, request_confirmed=True)
+        stale = self.store.get(item_id)
+        self.agent.reserve_publication(item_id, "default", 10, "", {}, 100)
+        before = self.store.snapshot()
+        with self.assertRaisesRegex(ValueError, "不能重新排队"):
+            intake.requeue_item(self.store, stale, 20, 100)
+        self.assertEqual(before, self.store.snapshot())
+        self.assertEqual(10, settings.pending_today(self.account()))
 
     def test_daily_cap_counts_pending_and_recovered_publication_once(self):
         self.store.update_preferences(**settings.smart_on({}, "default", dict(settings.DEFAULTS, daily_cap=30)))
@@ -570,6 +624,7 @@ class RewardRaiseTests(PublishBase):
         self.assertIn("上限", self.run_publish(item_id))
         self.assertEqual(0, again.clicks)
         after = self.assertStopped(item_id, "min_reward_raised", clicked=1)
+        self.assertEqual(30, after["publish_check"]["min_reward"])
         self.assertIsNone(after.get("publish_action"))
         account = self.store.snapshot()["account_metrics"]["default"]
         self.assertEqual((0, 0), (settings.spent_today(account), settings.pending_today(account)))

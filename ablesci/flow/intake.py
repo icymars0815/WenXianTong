@@ -527,16 +527,17 @@ def requeue_item(store, item, reward, points, who="用户"):
     """Withdraw the confirmation of a request that never reached 科研通 and return it to its batch's confirmation table,
     optionally with a new reward as its default. Re-publishing needs the normal two-step confirmation again.
     Refused for anything that may exist on the site: an attempted/uncertain/confirmed publish or a synced request."""
-    if item.get("source") != "import" or item.get("assist_url") or (item.get("publish_action") or {}).get("status"):
-        raise ValueError("该求助已提交或结果不确定，不能重新排队；请先在科研通“我的求助”核实")
-    if stage_of(item) not in ("queued", "attention") or item.get("pdf"):
-        raise ValueError("仅可重新排队尚未发布、没有文件的求助")
-    if reward is not None:
-        reward = validate_reward(reward, points)
     with store.lock:
         target = next((i for i in store.data["items"] if i["id"] == item["id"]), None)
-        if target is None:
+        if target is None or target.get("account_id", "default") != item.get("account_id", "default"):
             raise ValueError("未找到该条目")
+        # A site action may have started after the caller read the item.
+        if target.get("source") != "import" or target.get("assist_url") or (target.get("publish_action") or {}).get("status"):
+            raise ValueError("该求助已提交或结果不确定，不能重新排队；请先在科研通“我的求助”核实")
+        if stage_of(target) not in ("queued", "attention") or target.get("pdf"):
+            raise ValueError("仅可重新排队尚未发布、没有文件的求助")
+        if reward is not None:
+            reward = validate_reward(reward, points)
         history = (target.get("publish_history") or [])[-4:]
         if target.get("publish_check"):
             history.append(dict(target["publish_check"], requeued=now()))

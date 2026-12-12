@@ -309,7 +309,6 @@ def cmd_autostart(client, args):
     return dict(ok=True, autostart=bool(((client.state().get("autostart") or {}).get("enabled")))), OK
 
 
-AI_DEFAULT_AUTO = 10   # same as settings.AI_DEFAULT_AUTO (the CLI does not import the app modules)
 AI_RULES = ("AI 接管会设置：允许本程序代你在科研通操作（当前账户）；后台监控开启；只在有结果时提醒；"
             "每篇悬赏不超过 {auto} 积分的求助无需逐条确认（0 = 每篇都问）；每日花费上限 {cap} 积分；保留 {reserve} 积分；"
             "科研通要求提高悬赏时，超过已同意的金额就停下询问。登录/验证码、驳回、超出上限的花费仍需你本人决定。"
@@ -332,14 +331,19 @@ def cmd_ai(client, args):
     if args.mode == "off":
         client.post("/api/preferences", {"smart_mode": {"enabled": False}})
         return dict(ai_view(client.state()), message="AI 接管已关闭，相关设置已恢复为开启前的值"), OK
+    from ablesci.flow.settings import AI_DEFAULT_AUTO, AUTO_CONFIRM_RANGE, CAP_RANGE
     configured = "auto_confirm_max" in ((st.get("preferences") or {}).get("smart_config") or {}) or view["smart_mode"]
     auto = (view["auto_confirm_max"] if configured else AI_DEFAULT_AUTO) if args.auto_max is None else args.auto_max
     cap = view["daily_cap"] if args.daily_cap is None else args.daily_cap
+    if not isinstance(cap, int) or not CAP_RANGE[0] <= cap <= CAP_RANGE[1]:
+        raise ValueError("每日花费上限须为 %d–%d 的整数。需要逐篇确认请用 --auto-max 0" % CAP_RANGE)
+    if not isinstance(auto, int) or not AUTO_CONFIRM_RANGE[0] <= auto <= AUTO_CONFIRM_RANGE[1]:
+        raise ValueError("免确认额度须为 %d–%d 的整数（0 表示每篇都问）" % AUTO_CONFIRM_RANGE)
     rules = AI_RULES.format(auto=auto, cap=cap, reserve=view["reserve"])
     if not args.confirmed:
         return dict(ok=False, error="请先把以下规则告诉用户，用户同意后加 --confirmed 再执行", rules=rules), BUSINESS
     body = dict(enabled=True, confirmed=True, raise_max=view["raise_max"] or 50, reserve=view["reserve"] if view["reserve"] is not None else 50,
-                daily_cap=cap or 200, auto_confirm_max=auto)
+                daily_cap=cap, auto_confirm_max=auto)
     client.post("/api/preferences", {"smart_mode": body})
     client.post("/api/preferences", {"disclaimer_ack": True})
     return dict(ai_view(client.state()), rules=rules), OK
@@ -615,14 +619,26 @@ def cmd_get(client, args):
 
 
 def parse_rewards(values, ids):
+    """Resolve a common amount and per-paper overrides against the selected IDs before any requeue."""
     rewards = {}
+    common = None
     for value in values or []:
-        if "=" in value:
-            key, number = value.split("=", 1)
-            rewards[key.strip()] = int(number)
+        key, sep, number = value.partition("=")
+        amount = int(number if sep else value)
+        if sep:
+            key = key.strip()
+            if key not in ids:
+                raise ValueError("--reward 中的条目不在本次选择内，请核对条目 ID 和 --ids")
+            if key in rewards and rewards[key] != amount:
+                raise ValueError("同一条目指定了不同的悬赏积分")
+            rewards[key] = amount
         else:
-            rewards.update({i: int(value) for i in ids or []})
-            rewards["*"] = int(value)
+            if common is not None and common != amount:
+                raise ValueError("统一悬赏只能指定一个金额，逐篇指定请用 --reward ID=N")
+            common = amount
+    if common is not None:
+        for iid in ids:
+            rewards.setdefault(iid, common)
     return rewards
 
 
@@ -630,24 +646,35 @@ def cmd_confirm(client, args):
     """Preview (default) or, with --confirmed, confirm the 科研通 requests of a batch; a paper id whose publish stopped
     on a raised minimum reward is re-queued with --reward first."""
     st = client.state()
-    batch_id, ids = args.target, [i for i in (args.ids or "").split(",") if i] or None
+    batch_id = args.target
+    ids = [i.strip() for i in args.ids.split(",")] if args.ids is not None else None
+    if ids is not None and not all(ids):
+        raise ValueError("--ids 不可包含空条目，请用逗号分隔条目 ID")
     paper = next((i for i in st["items"] if i["id"] == args.target), None)
     if paper is not None:
+        if ids is not None and ids != [paper["id"]]:
+            raise ValueError("单篇确认的 --ids 与目标条目不一致")
         if not args.reward:
             return dict(ok=False, error="请用 --reward 指定新的悬赏（例如科研通要求的最低悬赏）"), BUSINESS
-        reward = parse_rewards(args.reward, [paper["id"]]).get(paper["id"])
+        ids = [paper["id"]]
+    elif args.reward and ids is None:
+        # Bind the amount to exactly the recommended rows shown by the service.
+        batch = next((b for b in st.get("batches", []) if b["id"] == batch_id), None)
+        if not batch:
+            raise ValueError("未找到该导入记录")
+        ids = [r["id"] for r in batch["items"] if r["checked"]]
+    rewards = parse_rewards(args.reward, ids) if args.reward else None
+    if paper is not None:
+        reward = rewards[paper["id"]]
         if not args.confirmed:
             return dict(ok=False, error="将撤回该条并以 %s 积分重新求助：告诉用户后加 --confirmed" % reward, id=paper["id"], reward=reward), BUSINESS
         if paper.get("request_confirmed") or (paper.get("stage") == "attention"):
             client.post("/api/mcp/requeue", {"id": paper["id"], "reward": reward, "confirmed": True})
             st = client.state()
             paper = next(i for i in st["items"] if i["id"] == paper["id"])
-        batch_id, ids = paper.get("batch_id"), [paper["id"]]
+        batch_id = paper.get("batch_id")
         if not batch_id:
             return dict(ok=False, error="该条目不在任何导入清单中，无法确认"), BUSINESS
-    rewards = parse_rewards(args.reward, ids) if args.reward else None
-    if rewards and "*" in rewards and ids is None:
-        rewards = None   # a single number without --ids applies through the default reward of each row
     preview = client.post("/api/mcp/confirm-preview", {"batch_id": batch_id, "item_ids": ids, "rewards": rewards})
     rows = [dict(id=r["id"], title=clip(r["title"] or r["doi"], 70), reward=r["reward"]) for r in preview["items"]]
     if not args.confirmed:

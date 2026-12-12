@@ -76,9 +76,9 @@ kytdl check <DOI> --title-file 原始标题.txt --json
 
 `kytdl ai status --json` 中，`spent_today` 是本机已记账的当日积分，`pending_today` 是当日已预留、仍待核实的积分。两者都占用当日额度。向用户说明花费时分别报告两项。
 
-- **批次积分。** `kytdl confirm <batch_id> --json` 预览篇数和预计积分。可用 `--ids a,b` 指定条目。告诉用户本次具体金额，用户同意后对同一批次及范围加 `--confirmed`。
+- **批次积分。** `kytdl confirm <batch_id> --json` 默认预览推荐求助的条目。用 `--ids a,b` 限定范围，用 `--reward 10` 给所选条目统一设置悬赏。加上 `--reward b=20` 可单独指定 b 的金额。单篇金额优先，指定金额的 ID 必须在所选范围内。告诉用户逐篇金额和总额，用户同意后保留原参数并加 `--confirmed`。余额未知且设有保留积分时，先用 `kytdl sync` 同步余额。
 - **网站提高悬赏。** 提示 `min_reward_raised` 时告诉用户 `site_min_reward`。新金额获同意后执行 `kytdl confirm <id> --reward <新金额> --confirmed --json`。书籍、章节、学位论文和疑难数据库的最低悬赏由网站给出。
-- **每日上限。** 看到 `daily_cap_reached`，立即把返回的 `prompt`、已花和下一笔金额告诉用户。用户同意具体新上限后，运行 `confirmation_command`，例如 `kytdl ai on --daily-cap 220 --confirmed`。重新跟踪已在队列的任务，包括等候付费高速下载的应助。已有逐篇授权设置和保留积分规则仍适用。若用户维持原上限，留待按原限制继续。
+- **每日上限。** 看到 `daily_cap_reached`，立即把返回的 `prompt`、已花和下一笔金额告诉用户。`--daily-cap` 可设为 10 至 2000 的整数，新上限在此后每天都有效。用户同意具体新上限后，运行 `confirmation_command`，例如 `kytdl ai on --daily-cap 220 --confirmed`。重新跟踪已在队列的任务，包括等候付费高速下载的应助。已有逐篇授权设置和保留积分规则仍适用。若用户维持原上限，留待按原限制继续。
 
 ## 6. 维护本地库和可选功能
 

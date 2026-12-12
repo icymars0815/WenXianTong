@@ -217,14 +217,25 @@ class PublishMixin:
             self.page.wait_for_timeout(500)
         return ""
 
-    def reserve_publication(self, item_id, account_id, reward, close_at, check, balance):
+    def reserve_publication(self, item_id, account_id, reward, close_at, check, balance, *, original=None):
         blocked = ""
 
         def reserve(data, item):
             nonlocal blocked
-            if item.get("publish_action") or item.get("assist_url"):
+            self.assert_mcp_authority()
+            if item.get("publish_action") or item.get("assist_url") or stage_of(item) != "queued":
                 raise PreconditionError("仅可发布尚未发布、未尝试过的本地求助")
+            # The form and any second confirmation dialog can outlive the user's original authorization.
+            if original is not None and any(item.get(k) != original.get(k) for k in
+                                            ("account_id", "doi", "request_confirmed", "request_reward")):
+                raise PreconditionError("求助条目或悬赏授权已变更，未提交")
             self.assert_publish_gate(data, account_id)
+            prefs = data.get("preferences", {})
+            base = item.get("request_reward") or intake.default_reward(prefs, balance)
+            if reward > base:
+                ok, why = pp.raise_decision(reward, balance, app_settings.raise_settings_for(prefs, account_id, base))
+                if not ok:
+                    raise PreconditionError("未提交：" + why)
             key = app_settings.publish_spend_key(item_id)
             floor = app_settings.balance_reserve_block(data, account_id, key, reward, balance=balance)
             if floor:
@@ -235,7 +246,6 @@ class PublishMixin:
             return dict(publish_action=attempt, publish_check=dict(check, kind="submitting", time=stamp))
 
         with self.store.site_spending_lock(account_id):
-            self.assert_mcp_authority()
             if self.stop.is_set():
                 raise PreconditionError("已停止，未发布")
             stamp = now()
@@ -300,6 +310,8 @@ class PublishMixin:
             self.publish_stop(item_id, failure["kind"], failure["message"], check, pause=True)
         base = item.get("request_reward") or intake.default_reward(prefs, points)
         reserve = pp.raise_settings(prefs)["reserve"]
+        if reserve and type(points) is not int:
+            self.publish_stop(item_id, "reserve_points", "余额未知，无法核对保留的 %d 积分，请先同步积分再重新确认" % reserve, check)
         if isinstance(points, int) and not isinstance(points, bool) and base > points - reserve:
             self.publish_stop(item_id, "reserve_points", "悬赏 %d 积分将使剩余积分低于保留值（现有 %d，保留 %d），未提交。请调整悬赏或保留积分" % (base, points, reserve), check)
 
@@ -408,7 +420,7 @@ class PublishMixin:
         try:
             with self.throttled(), self.native_publish_notices() as native_notice:
                 with page.expect_response(lambda r: "check-before-assist-create" in r.url, timeout=30000) as info:
-                    attempt = self.reserve_publication(item_id, account_id, reward, close_at, check, points)
+                    attempt = self.reserve_publication(item_id, account_id, reward, close_at, check, points, original=item)
                     submit.click()
                     tip_error = self.confirm_quick_tip(account_id, native_notice)
                     if tip_error:
@@ -444,7 +456,7 @@ class PublishMixin:
             self.publish_stop(item_id, "site_refused", "科研通未接受本次提交：" + (message[:120] or "未说明原因") + "（未重试）", dict(check, site_message=message[:200]))
         if code == 2:
             self.update_publish_attempt(item_id, account_id, attempt)
-            attempt = self.handle_confirm_prompt(item_id, account_id, message, reward, points, prefs, check)
+            attempt = self.handle_confirm_prompt(item, account_id, message, reward, points, prefs, check)
             reward = attempt["point"]
         elif code != 0:
             self.update_publish_attempt(item_id, account_id, attempt, uncertain=True)
@@ -464,8 +476,9 @@ class PublishMixin:
             raise ValueError("发布结果未确认，求助详情与本地记录冲突，请在科研通“我的求助”核实")
         self.store.event("已发布求助，悬赏 %d 积分，等待同步状态。" % reward, item_id=item_id, kind="publish")
 
-    def handle_confirm_prompt(self, item_id, account_id, message, reward, points, prefs, check):
+    def handle_confirm_prompt(self, item, account_id, message, reward, points, prefs, check):
         """code 2 「确认提示」. Only a pure “最低悬赏被提高” within the person's setting may be accepted; anything else stops."""
+        item_id = item["id"]
         page = self.page
         if pp.is_publish_gate_notice(message):
             self.publish_stop(item_id, "gate", pp.GATE_FAILURE_MESSAGE)
@@ -490,10 +503,10 @@ class PublishMixin:
         needed = pp.parse_raise(full)
         if needed is None or needed <= reward:
             self.publish_stop(item_id, "code2_other", "科研通弹出了需用户亲自查看的确认提示（并非单纯的“最低悬赏上调”），未提交：" + " ".join(full.split())[:140], check)
-        agreed = (self.store.get(item_id) or {}).get("request_reward") or reward
+        agreed = item.get("request_reward") or reward
         ok, why = pp.raise_decision(needed, points, app_settings.raise_settings_for(prefs, self.accounts.active_id, agreed))
         if not ok:
-            self.publish_stop(item_id, "min_reward_raised", why + "（当前设置的悬赏为 %d 积分）" % reward, dict(check, needed=needed, base=reward), notify_kind="min_bounty")
+            self.publish_stop(item_id, "min_reward_raised", why + "（当前设置的悬赏为 %d 积分）" % reward, dict(check, needed=needed, min_reward=needed, base=reward), notify_kind="min_bounty")
         over = app_settings.cap_block(prefs, self.store.snapshot().get("account_metrics", {}).get(self.accounts.active_id, {}), needed)
         if over:
             self.store.update(item_id, spending_wait=dict(kind="daily_cap", points=needed), note=over)
@@ -504,7 +517,8 @@ class PublishMixin:
         if self.stop.is_set():
             raise ValueError("已停止，未发布")
         with self.throttled():
-            attempt = self.reserve_publication(item_id, account_id, needed, check.get("close_at", ""), dict(check, reward=needed), points)
+            attempt = self.reserve_publication(item_id, account_id, needed, check.get("close_at", ""),
+                                                dict(check, reward=needed), points, original=item)
             try:
                 with self.native_publish_notices() as native_notice:
                     button.first.click()
