@@ -178,8 +178,7 @@ class BrowserAgent(AccountMixin, DownloadMixin, DecisionMixin, LayersMixin, Publ
             self.store.event(str(exc), item_id=item_id if known else None, kind="error", action="focus" if known else "")
             return
         if isinstance(exc, RetryScheduled):
-            # download() already stored status "retrying" + download_retry; just tell the person.
-            self.store.event(str(exc), item_id=item_id if known else None, kind="download", action="focus" if known else "")
+            self.store.event(str(exc), item_id=item_id if known else None, kind=action, action="focus" if known else "")
             return
         if self.page:
             try:

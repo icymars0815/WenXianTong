@@ -6,7 +6,7 @@ from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 
-from ablesci.flow import intake, task_budget
+from ablesci.flow import intake, task_budget, lookups
 from ablesci.flow.core import now, review_blockers, is_retracted
 from ablesci.flow.pipeline import stage_of, ai_review_task
 from ablesci.papers import delivery, local_library, pdf_review
@@ -208,6 +208,8 @@ def _row(store, data, task, raw, item, archive):
             return dict(row, status="needs_check", reason="缺少通过核对的 PDF 证据", next=f"kytdl result {item['id']} --json")
     elif item:
         state, note, action = _progress(item, data)
+        if state in ("screening", "requesting") and (retry := lookups.pending(item)):
+            row["retry"] = retry
         if stage_of(item) == "oa_review":
             row["via"] = "oa"
         if item.get("task_id") != task["id"] and state == "needs_points":

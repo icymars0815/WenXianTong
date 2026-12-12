@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ablesci.system import applog
-from ablesci.flow import intake
+from ablesci.flow import intake, lookups
 from ablesci.website import publish_policy as pp
 from ablesci.papers import oa_fetch
 from ablesci.flow import settings as app_settings
@@ -499,7 +499,7 @@ class McpApi:
         result = dict(
             id=item["id"], title=item.get("title", ""), doi=item.get("doi", ""), stage=stage, has_pdf=path is not None,
             automatic_pending=automatic_pending,
-            reference_check=item.get("reference_check"),
+            reference_check=item.get("reference_check"), retry=lookups.pending(item),
             acquisition=acquisition,
             local_path=str(path) if path else "", original_filename=item.get("original_filename", ""), local_filename=item.get("local_filename", "") or (path.name if path else ""),
             size_bytes=size,
@@ -587,6 +587,7 @@ class McpApi:
         res = oa_fetch.lookup_only(doi, prefs.get("oa_contact_email", ""), prefs.get("core_api_key", ""), self.store.root)
         links = [dict(url=l.get("url"), source=l.get("source"), version=l.get("version"), license=l.get("license")) for l in res.get("links") or []]
         return dict(doi=doi, status=res["status"], oa_status=res.get("oa_status"), is_oa=res.get("is_oa"), license=res.get("license"),
+                    retryable=res["status"] == "failed" and lookups.transient_oa(res.get("attempts") or []),
                     version=res.get("version"), links=links, landing_url=res.get("landing_url"), cached=res.get("cached"),
                     source_oa_status=res.get("source_oa_status"),
                     tried=[str(a)[:120] if not isinstance(a, dict) else {k: v[:80] if isinstance(v, str) else v for k, v in a.items()} for a in (res.get("attempts") or [])[-12:]])

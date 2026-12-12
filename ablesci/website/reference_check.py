@@ -5,6 +5,7 @@ import re
 from urllib.error import HTTPError
 from urllib.parse import quote
 
+from ablesci.flow import lookups
 from ablesci.flow.core import doi_value, critical_title_difference, normalize_author, now
 from ablesci.papers import metadata
 from ablesci.website import publish_policy as pp
@@ -107,12 +108,13 @@ def verify(doi, expected_title, get=None, *, authors=(), allow_doi_only=False):
     if not expected_title and not allow_doi_only:
         out["problems"].append("没有该文献的标题，无法与登记信息比对")
         return out
-    records, errors, conflicts = [], [], []
+    records, errors, conflicts, transient = [], [], [], []
     for name, fetch in (("Crossref", crossref), ("PubMed", pubmed)):
         try:
             record = fetch(doi, get)
         except Exception as exc:   # offline / API down: counts as "could not check", never as a pass
             errors.append("%s 查询失败（%s）" % (name, type(exc).__name__))
+            transient.append(lookups.transient_error(exc))
             out["checks"].append(dict(source=name, state="unavailable"))
             continue
         if record is None:
@@ -142,6 +144,8 @@ def verify(doi, expected_title, get=None, *, authors=(), allow_doi_only=False):
         out.update(verified=True, state="verified", sources=[r["source"] for r in records], record=records[0])   # Crossref first: it knows the type
     elif not errors:
         out.update(state="not_found")
+    elif all(transient):
+        out["retryable"] = True
     return out
 
 

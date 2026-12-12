@@ -17,7 +17,7 @@ def brief(report):
     for row in report["papers"]:
         status, iid = row["status"], row.get("id")
         keys = ("number", "id", "doi", "status", "via", "archive_source", "version", "path", "sha256",
-                "duplicate_of", "reason", "reward")
+                "duplicate_of", "reason", "reward", "retry")
         paper = {k: row[k] for k in keys if row.get(k)}
         if not row.get("doi"):
             paper["title"] = row.get("title", "")

@@ -3,14 +3,14 @@ from contextlib import contextmanager
 import re
 import time
 from datetime import datetime
-from ablesci.flow import intake, task_budget
+from ablesci.flow import intake, task_budget, lookups
 from ablesci.website import publish_policy as pp
 from ablesci.website import reference_check
 from ablesci.flow import settings as app_settings
 from ablesci.flow.core import doi_value, now
 from ablesci.papers.metadata import fetch_metadata
-from ablesci.flow.pipeline import stage_of, account_publish_gate
-from ablesci.website.agent_common import PreconditionError
+from ablesci.flow.pipeline import stage_of, account_publish_gate, publish_retry_waiting
+from ablesci.website.agent_common import PreconditionError, RetryScheduled
 
 
 class PublishMixin:
@@ -112,8 +112,28 @@ class PublishMixin:
 
     def require_verified_reference(self, item, check):
         result = reference_check.verify_item(item)
-        self.store.update(item["id"], reference_check=result)
         check["reference_check"] = result
+        # Only defer a fresh preflight, before opening any website form or reserving points.
+        prior = item.get("publish_retry") or {}
+        retry = None
+        if (result.get("retryable") and result.get("state") == "unavailable" and not result["verified"]
+                and item.get("request_confirmed") is True and not item.get("publish_blocked")
+                and not item.get("publish_action") and prior.get("kind") in (None, "reference")):
+            retry = lookups.schedule("reference", prior.get("count", 0))
+        with self.store.lock:
+            current = self.store.get(item["id"])
+            if (not current or stage_of(current) != "queued" or current.get("account_id", "default") != self.accounts.active_id
+                    or any(current.get(k) != item.get(k) for k in ("doi", "title", "submitted_reference", "request_confirmed",
+                           "request_reward", "publish_blocked", "publish_action", "publish_retry"))):
+                raise PreconditionError("核对期间条目或授权已变化，未继续发布")
+            fields = dict(reference_check=result)
+            if retry:
+                fields.update(publish_retry=retry, note="书目接口暂时不可用，将于 %s 自动重试，尚未提交" % retry["next_at"][11:19])
+            elif prior.get("kind") == "reference":
+                fields.update(publish_retry=None, note="")
+            self.store.update(item["id"], **fields)
+        if retry:
+            raise RetryScheduled(fields["note"])
         if not result["verified"]:
             self.publish_stop(item["id"], "unverified_reference", "Crossref / PubMed 无法确认原始引用（%s），未打开科研通发布页、未提交。核实失败不等于文献不存在，请检查 DOI、标题、作者或稍后重试。" % "；".join(result["problems"][:3]), check)
         return result["record"]["title"]
@@ -277,6 +297,8 @@ class PublishMixin:
         account_id = self.accounts.active_id
         if stage_of(item) != "queued" or item.get("publish_action"):
             raise PreconditionError("仅可发布尚未发布、未尝试过的本地求助")
+        if publish_retry_waiting(item, datetime.now().astimezone()):
+            raise PreconditionError("正在等待书目核验重试，尚未提交")
         snapshot = self.store.snapshot()
         self.assert_publish_gate(snapshot, account_id)
         prefs = snapshot.get("preferences", {})

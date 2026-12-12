@@ -232,7 +232,7 @@ class TaskTests(unittest.TestCase):
             api.do_confirm(dict(batch_id="B1", confirm_token=preview["confirm_token"], confirmed=True))
         self.assertFalse(self.store.get(b)["request_confirmed"])
 
-    def test_transient_failure_is_retried_once_and_rate_limits_are_held(self):
+    def test_transient_failure_is_retried_with_backoff_and_rate_limits_are_held(self):
         tid = tasks.create(self.store, "default", dict(text="10.1234/test\n10.1234/limited"))
         a, b = self.store.snapshot()["tasks"][tid]["item_ids"]
         self.store.update_preferences(**takeover(auto=10))
@@ -241,6 +241,7 @@ class TaskTests(unittest.TestCase):
                 patch.object(oa_fetch, "fetch_open_access", side_effect=[
                     dict(status="failed", attempts=[dict(status=503)]),
                     dict(status="failed", attempts=[dict(status=429)]),
+                    dict(status="failed", attempts=[dict(status=503)]),
                     dict(status="failed", attempts=[dict(status=503)])]) as fetch:
             self.pipeline.oa_run(a)
             self.assertTrue(self.store.get(a)["oa_check"]["retry_at"])
@@ -253,6 +254,12 @@ class TaskTests(unittest.TestCase):
             self.assertEqual(a, intake.next_screening(self.store))
             self.pipeline.oa_run(a)
             self.assertIsNone(fetch.call_args.kwargs["cache_root"])
+            self.assertEqual(2, self.store.get(a)["oa_check"]["retry_count"])
+            self.assertIsNone(intake.next_screening(self.store))
+            self.store.update(a, oa_check=dict(self.store.get(a)["oa_check"], retry_at="2001-01-01T00:00:00+08:00"))
+            self.assertEqual(a, intake.next_screening(self.store))
+            self.pipeline.oa_run(a)
+            self.assertNotIn("retry_at", self.store.get(a)["oa_check"])
             self.assertIsNone(intake.next_screening(self.store))
             self.assertIsNotNone(intake.find_batch(self.store, tid)["screening_done_at"])
             self.assertEqual([], self.pipeline.ai_auto_confirm())

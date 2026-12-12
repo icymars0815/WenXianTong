@@ -139,6 +139,19 @@ class SimpleDownloads(unittest.TestCase):
         step, = result["next_actions"]
         self.assertEqual(dict(action="needs_user", reason="task_budget", ids=[a, b], estimated_points=20), step)
 
+    def test_background_retry_is_visible_after_reopening_a_task(self):
+        tid, a, b = self.ready()
+        future = "2099-05-01T00:00:00+00:00"
+        self.store.update(a, oa_check=dict(status="failed", retry_at=future, retry_count=2))
+        self.store.update(b, request_confirmed=True, request_reward=10,
+                          publish_retry=dict(kind="reference", count=1, next_at=future))
+        result = self.cli("task", "status", tid, "--brief")
+        self.assertEqual(["watch"], [s["action"] for s in result["next_actions"]])
+        first, second = result["papers"]
+        self.assertEqual(dict(kind="oa", count=2, next_at=future), first["retry"])
+        self.assertEqual(dict(kind="reference", count=1, next_at=future), second["retry"])
+        self.assertEqual(second["retry"], self.cli("result", b)["retry"])
+
     def test_even_with_takeover_free_and_local_misses_never_escalate(self):
         self.store.update_preferences(**takeover(auto=10))
         local = self.cli("get", base.DOI, "--brief", "--mode", "local")
@@ -162,6 +175,8 @@ class SimpleDownloads(unittest.TestCase):
             self.assertTrue(item["oa_check"]["retry_at"])
             self.assertEqual(("screening", False), kytdl.get_row(item, {}, {}, 0))
             self.assertFalse(intake.classify(item)["selectable"])
+            self.pipeline.oa_run(iid)
+            self.assertEqual(2, self.store.get(iid)["oa_check"]["retry_count"])
             self.pipeline.oa_run(iid)
         self.assertIsNone(intake.next_screening(self.store))
         self.assertEqual([], self.pipeline.ai_auto_confirm())

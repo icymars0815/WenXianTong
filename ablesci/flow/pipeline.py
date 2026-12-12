@@ -6,7 +6,7 @@ from ablesci.system import applog
 from datetime import datetime, timedelta
 
 from ablesci.papers import local_library, oa_fetch
-from ablesci.flow import settings as app_settings, task_budget
+from ablesci.flow import settings as app_settings, task_budget, lookups
 from ablesci.papers import zotero_bridge
 from ablesci.flow.core import doi_value, now as clock, review_blockers
 from ablesci.papers.metadata import verify_with_metadata, fetch_metadata
@@ -504,7 +504,7 @@ def next_step(items, account, prefs, now, session=True, local=True):
         return step("wait_user", unconfirmed[0], "待确认求助清单", True, "确认清单中勾选并确认后，才会向科研通求助：" + _title(unconfirmed[0]))
     retrying = [i for i in of("queued") if i.get("request_confirmed") is True and publish_retry_waiting(i, now)]
     if retrying:
-        return step("wait", retrying[0], "等待重试识别", False, _title(retrying[0]) + "科研通识别暂时失败，将于 "
+        return step("wait", retrying[0], "等待重试核验", False, _title(retrying[0]) + "书目查询暂时失败，将于 "
                     + str(retrying[0]["publish_retry"]["next_at"])[11:16] + " 自动重试")
     return step("idle", None, "暂无待办", False, "")
 
@@ -1039,14 +1039,12 @@ class Pipeline:
         if res["status"] != "downloaded":
             fields = dict(oa_check=check)
             if item.get("batch_id") and not item.get("request_confirmed") and res["status"] == "failed":
-                codes = {str(a.get("status")) for a in check["attempts"]}
-                transient = bool(codes & {"500", "502", "503", "504", "time cap", "TimeoutError", "URLError",
-                                          "ConnectionError", "request deadline exceeded"})
-                if (transient and not old.get("retry_at") and not human and not lookup_only and not only_url
-                        and not (codes & {"429", "skipped (429)", "403", "target exists", "write error"})
-                        and not any(a.get("challenge") for a in check["attempts"])):
-                    check["retry_at"] = (datetime.now().astimezone() + timedelta(minutes=1)).isoformat(timespec="seconds")
-                    note = "免费来源暂时不可用，将在一分钟后重试一次"
+                count = old.get("retry_count", 1) if old.get("retry_at") else 0
+                retry = lookups.schedule("oa", count)
+                if (retry and lookups.transient_oa(check["attempts"]) and not res.get("challenge")
+                        and not human and not lookup_only and not only_url):
+                    check.update(retry_at=retry["next_at"], retry_count=retry["count"])
+                    note = "免费来源暂时不可用，将于 %s 自动重试" % retry["next_at"][11:19]
                 else:
                     note = "免费来源查询失败，可稍后重试，已暂停自动求助"
                 store.update(item_id, oa_check=check, note=note, oa_fresh_lookup=False)

@@ -26,7 +26,7 @@ class TransientError(ValueError):
 
 
 class RetryScheduled(ValueError):
-    """A download did not finish but will be retried automatically; the item must NOT go to attention."""
+    """The scheduler will resume this operation. Keep the current stage."""
 
 
 OPEN_TIMEOUT_TEXT = "科研通页面在 45 秒内未能打开，可能较为繁忙，请稍后重试"

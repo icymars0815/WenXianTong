@@ -6,11 +6,13 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
+from datetime import datetime, timedelta
 
 from ablesci.cli import kytdl
 from ablesci.cli.kytdl_client import Client
-from ablesci.flow import intake
+from ablesci.flow import intake, lookups
+from ablesci.flow.pipeline import next_step, PIPELINE_RULES_VERSION
 from ablesci.website import reference_check as rc
 from tests.helpers import PublishBase, DOI, TITLE, DETAIL, El, start, stop
 from tests import test_flow_fixes_20261102 as old_fixes
@@ -21,6 +23,36 @@ RECORD = dict(source="Crossref", doi=DOI, title=TITLE, kind="journal-article", a
 
 
 class ReferenceEvidenceTests(unittest.TestCase):
+    def test_only_transient_transport_errors_or_recoverable_http_statuses_are_retryable(self):
+        for error, retry in [(URLError(ConnectionResetError()), True), (TimeoutError(), True),
+                             (HTTPError("https://example.invalid", 503, "", None, None), True),
+                             (HTTPError("https://example.invalid", 429, "", None, None), False),
+                             (HTTPError("https://example.invalid", 403, "", None, None), False),
+                             (ValueError("bad data"), False)]:
+            with self.subTest(error=type(error).__name__), patch.object(rc, "crossref", side_effect=error), \
+                    patch.object(rc, "pubmed", return_value=None):
+                result = rc.verify(DOI, TITLE)
+                self.assertEqual(retry, bool(result.get("retryable")))
+        with patch.object(rc, "crossref", side_effect=TimeoutError()), patch.object(rc, "pubmed", return_value=RECORD):
+            self.assertFalse(rc.verify(DOI, "A conflicting title").get("retryable"))
+            self.assertFalse(rc.verify(DOI, TITLE).get("retryable"))
+
+    def test_cli_read_only_checks_retry_without_replaying_writes(self):
+        for name, good in [("check", dict(verified=True)), ("oa", dict(status="found"))]:
+            with patch.object(Client, "post", side_effect=[dict(retryable=True), dict(retryable=True), good]) as post, \
+                    patch("ablesci.cli.kytdl.time.sleep") as sleep:
+                args = kytdl.parser().parse_args([name, DOI, "--json"])
+                result, code = args.run(Client(), args)
+                self.assertEqual(0, code)
+                self.assertEqual(2, result["retry_count"])
+                self.assertEqual(list(lookups.CLI_DELAYS), [c.args[0] for c in sleep.call_args_list])
+                self.assertEqual(3, post.call_count)
+                self.assertTrue(all(c.args[0] in ("/api/mcp/reference-check", "/api/mcp/oa-lookup") for c in post.call_args_list))
+        with patch.object(Client, "post", return_value=dict(started=False, retryable=True)) as post:
+            args = kytdl.parser().parse_args(["oa", DOI, "--download"])
+            args.run(Client(), args)
+            post.assert_called_once()
+
     def get(self, cr=True, pm=None, offline=False):
         def get(url):
             if offline:
@@ -139,6 +171,63 @@ class PublishReferenceGateTests(PublishBase):
         iid = self.item()
         self.assertIn("不等于", self.run_publish(iid))
         self.assertEqual("unavailable", self.store.get(iid)["reference_check"]["state"])
+        self.agent.goto.assert_not_called()
+
+    def test_temporary_outage_defers_only_this_item_then_submits_once(self):
+        self.cr.side_effect = [URLError("temporary"), dict(RECORD)]
+        iid = self.item(request_confirmed=True, request_reward=10, oa_check=dict(status="not_oa"))
+        self.script(response=dict(code=0), nav=DETAIL)
+        self.assertIn("自动重试", self.run_publish(iid))
+        item = self.store.get(iid)
+        retry = lookups.pending(item)
+        self.assertEqual(("reference", 1), (retry["kind"], retry["count"]))
+        self.assertIsNone(item.get("publish_action"))
+        self.assertFalse(item.get("publish_blocked"))
+        self.assertEqual(100, self.store.snapshot()["account_metrics"]["default"]["points"])
+        self.assertEqual(0, self.page.submit.clicks)
+        self.agent.goto.assert_not_called()
+        policy = dict(pipeline_auto_publish=True, pipeline_rules_version=PIPELINE_RULES_VERSION)
+        due = datetime.fromisoformat(retry["next_at"])
+        def plan(items, when):
+            return next_step(items, dict(points=100), policy, when)
+        self.assertEqual("wait", plan([item], due - timedelta(seconds=1))["action"])
+        self.assertEqual("publish", plan([item], due)["action"])
+        other = dict(item, id="other", publish_retry=None)
+        self.assertEqual("other", plan([item, other], due - timedelta(seconds=1))["item_id"])
+        self.assertIn("等待", self.run_publish(iid))
+        self.assertEqual(1, self.cr.call_count)
+        self.store.update(iid, publish_retry=dict(retry, next_at="2000-01-01T00:00:00+00:00"))
+        self.assertIsNone(self.run_publish(iid))
+        self.assertEqual(1, self.page.submit.clicks)
+        self.assertFalse(self.store.get(iid).get("publish_retry"))
+        self.assertEqual("confirmed", self.store.get(iid)["publish_action"]["status"])
+
+    def test_repeated_outages_exhaust_at_two_and_never_open_site(self):
+        self.cr.side_effect = TimeoutError()
+        self.pm.side_effect = URLError("temporary")
+        iid = self.item(request_confirmed=True, request_reward=10)
+        for count in (1, 2):
+            self.assertIn("自动重试", self.run_publish(iid))
+            retry = self.store.get(iid)["publish_retry"]
+            self.assertEqual(count, retry["count"])
+            remaining = (datetime.fromisoformat(retry["next_at"]) - datetime.now().astimezone()).total_seconds()
+            self.assertAlmostEqual(lookups.DELAYS[count - 1], remaining, delta=3)
+            self.store.update(iid, publish_retry=dict(retry, next_at="2000-01-01T00:00:00+00:00"))
+        self.run_publish(iid)
+        self.assertStopped(iid, "unverified_reference")
+        self.assertIsNone(self.store.get(iid).get("publish_retry"))
+        self.agent.goto.assert_not_called()
+        self.assertEqual(3, self.cr.call_count)
+
+    def test_conflict_after_network_recovery_stops_immediately(self):
+        self.cr.side_effect = [TimeoutError(), dict(RECORD, title="An unrelated fictional publication")]
+        iid = self.item(request_confirmed=True)
+        self.run_publish(iid)
+        retry = self.store.get(iid)["publish_retry"]
+        self.store.update(iid, publish_retry=dict(retry, next_at="2000-01-01T00:00:00+00:00"))
+        self.run_publish(iid)
+        self.assertStopped(iid, "unverified_reference")
+        self.assertEqual("mismatch", self.store.get(iid)["reference_check"]["state"])
         self.agent.goto.assert_not_called()
 
     def test_real_doi_wrong_citation_and_forged_metadata_are_blocked(self):

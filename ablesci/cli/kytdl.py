@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 from ablesci.cli import research
+from ablesci.flow import lookups
 from ablesci.cli.kytdl_client import ApiError, Client, DEFAULT_BASE, ServiceDown, TOKEN_PATH, WAIT_MAX_SECONDS, wait_until
 
 OK, BUSINESS, DOWN, DENIED, NEEDS = 0, 1, 2, 3, 4
@@ -204,6 +205,18 @@ def cmd_library(client, args):
     return reply, OK if reply["ok"] else BUSINESS
 
 
+def read_lookup(client, route, body, timeout):
+    """Repeat only a read-only lookup classified as transient by the service."""
+    result = client.post(route, body, timeout=timeout)
+    for count, seconds in enumerate(lookups.CLI_DELAYS, 1):
+        if not result.get("retryable"):
+            break
+        time.sleep(seconds)
+        result = client.post(route, body, timeout=timeout)
+        result["retry_count"] = count
+    return result
+
+
 def cmd_check(client, args):
     from ablesci.flow.core import doi_value
     body = {"doi": doi_value(args.target)} if doi_value(args.target) else {"id": args.target}
@@ -211,7 +224,7 @@ def cmd_check(client, args):
         if "id" in body:
             raise ValueError("核对已有条目时使用保存的原始引用；--title-file 仅用于独立 DOI 查询")
         body["title"] = " ".join((sys.stdin.read() if args.title_file == "-" else Path(args.title_file).read_text("utf-8-sig")).split())
-    result = client.post("/api/mcp/reference-check", body, timeout=60)
+    result = read_lookup(client, "/api/mcp/reference-check", body, 60)
     return result, OK if result.get("verified") else NEEDS
 
 
@@ -223,7 +236,7 @@ def cmd_oa(client, args):
         if not reply.get("started"):
             return dict(ok=False, error="未开始：" + reply.get("reason", ""), id=reply.get("id")), BUSINESS
         return dict(ok=True, started=True, id=reply["id"], next="kytdl wait %s --until oa_finished; kytdl result %s" % (reply["id"], reply["id"])), OK
-    reply = client.post("/api/mcp/oa-lookup", {"doi": args.doi}, timeout=130)
+    reply = read_lookup(client, "/api/mcp/oa-lookup", {"doi": args.doi}, 130)
     found = reply["status"] == "found"
     return dict(reply, ok=found), OK if found else BUSINESS
 
@@ -473,6 +486,8 @@ def paper_event(item, status, batch_id):
     ev = dict(event="paper", time=time.strftime("%H:%M:%S"), id=item["id"], doi=item.get("doi", ""),
               title=clip(item.get("title") or item.get("doi"), 80), status=status, note=clip(item.get("note"), 160))
     check = item.get("publish_check") or {}
+    if retry := lookups.pending(item):
+        ev["retry"] = retry
     if status == "needs_person" and check.get("kind"):
         ev["reason"] = check["kind"]
         if isinstance(check.get("min_reward"), int):
@@ -596,6 +611,8 @@ def cmd_watch(client, args):
 def get_result_row(client, item, status):
     row = dict(id=item["id"], title=clip(item.get("title") or item.get("doi"), 80), doi=item.get("doi", ""), status=status,
                reward=item.get("request_reward"), note=clip(item.get("note"), 120))
+    if retry := lookups.pending(item):
+        row["retry"] = retry
     if status == "done":
         result = client.post("/api/mcp/result", {"id": item["id"]})
         if result.get("local_path"):
