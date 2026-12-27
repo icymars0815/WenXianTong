@@ -7,8 +7,7 @@ from datetime import datetime, timedelta
 
 from ablesci.papers import local_library, oa_fetch
 from ablesci.flow import settings as app_settings, task_budget, lookups
-from ablesci.papers import zotero_bridge
-from ablesci.flow.core import doi_value, now as clock, review_blockers
+from ablesci.flow.core import doi_value, now as clock, review_blockers, item_retracted
 from ablesci.papers.metadata import verify_with_metadata, fetch_metadata
 from ablesci.flow.ratelimit import PublishLimiter
 from ablesci.website.rejection_policy import rejection_decision
@@ -161,6 +160,8 @@ def gate(items, account=None):
         if pending_answer(item):
             return dict(blocked=True, item_id=item["id"], reason=GATE_TEXT + "（请先处理" + _title(item) + "）")
     account = account or {}
+    if account.get("site_gate_sync_issue"):
+        return dict(blocked=True, item_id=None, reason=GATE_TEXT + "（" + account["site_gate_sync_issue"] + "）")
     if account.get("site_gate") and not _later(account.get("last_sync_success_time"), account["site_gate"]):
         if site_gate_ack_pending(account):
             reason = "请在科研通确认提示，处理应助后手动同步"
@@ -183,7 +184,10 @@ def acquisition_state(item, blocked_gate=None):
     stage = stage_of(item)
     status = (item.get("website_status") or "").strip()
     if item.get("pdf"):
-        # done = the person (or AI takeover within its rules) accepted the file, even if the local check was partial
+        if stage == "done":
+            from ablesci.flow.fulfillment import evidence_problem
+            if issue := evidence_problem(item):
+                return dict(code="file_needs_review", label=issue)
         if stage != "done" and (stage == "oa_review" or (item.get("verification") or {}).get("status") not in (None, "identity_match")):
             return dict(code="file_needs_review", label="文件待核对")
         return dict(code="file_available", label="已获得文件")
@@ -220,7 +224,7 @@ def rules_ok(prefs, key):
 
 def _auto_adopt_ok(item, prefs):
     v = item.get("verification") or {}
-    return (not review_blockers(v) and rules_ok(prefs, "pipeline_auto_adopt") and v.get("status") == "identity_match" and bool(v.get("sha256"))
+    return (not item_retracted(item) and not review_blockers(v) and rules_ok(prefs, "pipeline_auto_adopt") and v.get("status") == "identity_match" and bool(v.get("sha256"))
             and (v.get("bibliography") or {}).get("status") == "match" and not item.get("adopt_action")
             and rejection_decision(item, prefs)["eligible"])
 
@@ -236,7 +240,7 @@ def ai_adopt_ok(item):
         blocked.discard("publication_version")
     if a.get("reviewed_title_critical") is True:
         blocked.discard("title_critical_difference")
-    return (not blocked and a.get("status") == "passed" and bool(v.get("sha256")) and a.get("sha256") == v.get("sha256") and bool(target)
+    return (not item_retracted(item) and not blocked and a.get("status") == "passed" and bool(v.get("sha256")) and a.get("sha256") == v.get("sha256") and bool(target)
             and doi_value(a.get("doi") or "") == target and (v.get("bibliography") or {}).get("status") != "mismatch"
             and v.get("status") in ("identity_match", "review", "conflict") and not item.get("adopt_action"))
 
@@ -251,7 +255,7 @@ def local_match_ok(item):
     v, b = item.get("verification") or {}, (item.get("verification") or {}).get("bibliography") or {}
     target = doi_value(item.get("doi") or "")
     dois = {doi_value(d or "") for d in v.get("primary_dois") or []}
-    if review_blockers(v) or v.get("status") != "review" or not v.get("sha256") or not target or (dois - {target}) or item.get("adopt_action"):
+    if item_retracted(item) or review_blockers(v) or v.get("status") != "review" or not v.get("sha256") or not target or (dois - {target}) or item.get("adopt_action"):
         return False
     if (v.get("title_score") or 0) >= pp.TITLE_MIN * 100 and b.get("status") == "match":
         return True
@@ -265,7 +269,7 @@ def oa_auto_keep_ok(item):
     or the same strong local evidence as local_match_ok."""
     v = item.get("verification") or {}
     b = v.get("bibliography") or {}
-    if (review_blockers(v) or not v.get("sha256") or (item.get("oa_check") or {}).get("file_unavailable")
+    if (item_retracted(item) or review_blockers(v) or not v.get("sha256") or (item.get("oa_check") or {}).get("file_unavailable")
             or any(b.get(k) in ("mismatch", "difference") for k in ("status", "title_status", "author_status", "abstract_status"))):
         return False
     target = doi_value(item.get("doi") or "")
@@ -331,13 +335,28 @@ def preprint_doi(item):
     return ""
 
 
+def automatic_pending(item, prefs, active):
+    """Report a pending action only when the same item can enter the automatic decision path."""
+    if (item.get("account_id", "default") != active or not app_settings.ai_takeover(prefs, active)
+            or item.get("resume_required") or item.get("requires_preview") or item_retracted(item)):
+        return False
+    if stage_of(item) == "oa_review":
+        return oa_auto_keep_ok(item)
+    if (stage_of(item) != "awaiting_decision" or item.get("request_confirmed") is not True
+            or not item.get("request_mcp_auto_publish") or item.get("publish_blocked")):
+        return False
+    forced = dict(prefs, pipeline_auto_adopt=True, pipeline_rules_version=PIPELINE_RULES_VERSION, rejection_mode="manual")
+    return _auto_adopt_ok(item, forced) or ai_adopt_ok(item) or local_match_ok(item)
+
+
 def ai_review_task(item, when=None):
     """Under AI takeover: the file this paper is waiting on needs the AI to look at it (the strong local rules could not
     decide). Returns dict(kind, since, minutes, escalate, next, hint) or None. Used by the inbox notice, `kytdl status`
     (needs_user), needs-attention and `kytdl watch`, so every place gives the same task (real gap, 2026-11-10)."""
     stage = stage_of(item)
     if stage == "awaiting_decision" and item.get("source") == "website" and item.get("request_confirmed") is True:
-        if ai_adopt_ok(item) or (not review_blockers(item.get("verification")) and (local_match_ok(item) or (item.get("verification") or {}).get("status") == "identity_match")):
+        forced = dict(pipeline_auto_adopt=True, pipeline_rules_version=PIPELINE_RULES_VERSION)
+        if ai_adopt_ok(item) or local_match_ok(item) or _auto_adopt_ok(item, forced):
             return None
         iid = item["id"]
         nxt = ("kytdl pages %s --pages 1 -> 看图 -> 对得上: kytdl verify %s --doi <首页DOI> --title-file <标题文件> --confirmed；"
@@ -431,8 +450,6 @@ def next_step(items, account, prefs, now, session=True, local=True):
     if busy:
         return step("wait", busy[0], "等待下载完成", False, _title(busy[0]) + "下载中")
     for item in of("awaiting_decision"):
-        if rejection_decision(item, prefs)["action"] == "auto_reject":
-            return step("reject_auto", item, "自动驳回明确不符的应助", False, "首页 DOI 与标题均明确不符")
         if _auto_adopt_ok(item, prefs):
             return step("adopt", item, "自动采纳完全匹配的应助", False, "DOI、标题、作者与摘要均匹配")
     pending = of("awaiting_decision")
@@ -472,6 +489,7 @@ def next_step(items, account, prefs, now, session=True, local=True):
     held = [i for i in of("queued") if (i.get("oa_check") or {}).get("status") == "needs_human" and i.get("request_confirmed") is not True]
     # publish_blocked: an earlier publish attempt stopped on a check and the person took it over -> never auto-published again
     queued = [i for i in of("queued") if i not in held and i["id"] not in awaiting_oa and i.get("request_confirmed") is True and not i.get("publish_blocked")
+              and not i.get("resume_required") and not i.get("requires_preview") and i.get("task_mode") not in ("local", "free")
               and not publish_retry_waiting(i, now)]
     unconfirmed = [i for i in of("queued") if i.get("request_confirmed") is not True and i.get("batch_id") and i["id"] not in awaiting_oa]
     if not queued and held:
@@ -483,7 +501,7 @@ def next_step(items, account, prefs, now, session=True, local=True):
         if blocked["blocked"]:
             holder = next((i for i in items if i["id"] == blocked["item_id"]), None)
             if holder is None:
-                if not pending_ack and (due or not _later(account.get("last_sync_time"), account.get("site_gate"))):
+                if not pending_ack and (due or (account.get("site_gate") and not _later(account.get("last_sync_time"), account.get("site_gate")))):
                     return step("sync", None, "同步求助状态", False, blocked["reason"])
                 return step("wait_user", item, "需先处理已收到的应助", True, blocked["reason"])
             if retry_waiting(holder, now):
@@ -586,7 +604,6 @@ class Pipeline:
             self.watchdog()
             try:
                 self.screen_step()
-                self.notify_zotero_readiness()
                 self.ai_auto_keep_oa()
                 self.ai_auto_confirm()
                 self.resume_spending_waits()
@@ -596,6 +613,7 @@ class Pipeline:
             except Exception as exc:
                 applog.record(self.store, "pipeline", "tick", exc)
             try:
+                self.notify_zotero_readiness()
                 self.zotero_step()
             except Exception as exc:
                 applog.record(self.store, "zotero", "step", exc)
@@ -656,13 +674,19 @@ class Pipeline:
             self._library_retry.pop(iid, None)
 
     # ---- optional Zotero integration (zotero_bridge): local only, never blocks anything else ----
-    zotero_offers = None   # zotero_bridge.FileOffers, set by app.make_server together with file_base
+    zotero_offers = None   # Lazily created for an enabled connector.
     file_base = ""
     zotero_thread = None
 
+    def _zotero_config(self):
+        with self.store.lock:
+            return app_settings.zotero_settings(self.store.data.get("preferences"))
+
     def zotero_check(self, item_id):
         """Before a 科研通 request: is this DOI already in the user's Zotero library? Stored as item.zotero_check."""
-        cfg = zotero_bridge.settings(self.store.snapshot().get("preferences", {}))
+        cfg = self._zotero_config()
+        if not cfg["check"]:
+            return None
         item = self.store.get(item_id) or {}
         old = item.get("zotero_check") or {}
         checked = _time(old.get("time"))
@@ -670,7 +694,10 @@ class Pipeline:
             age = (datetime.now().astimezone() - checked).total_seconds() if checked else None
         except TypeError:
             age = None
-        if not cfg["check"] or not item.get("doi") or (old and age is not None and age < (60 if old.get("status") == "unavailable" else 300)):
+        if not item.get("doi") or (old and age is not None and age < (60 if old.get("status") == "unavailable" else 300)):
+            return None
+        zotero_bridge = app_settings.zotero_module()
+        if zotero_bridge is None:
             return None
         try:
             found = zotero_bridge.find(item["doi"])
@@ -686,11 +713,13 @@ class Pipeline:
         return result
 
     def notify_zotero_readiness(self):
-        items, _, prefs, _ = self._view()
         notifier = getattr(self, "notifier", None)
-        if notifier is None or not zotero_bridge.settings(prefs)["check"]:
+        if notifier is None or not self._zotero_config()["check"]:
             return
-        health = zotero_bridge.readiness(prefs)
+        zotero_bridge = app_settings.zotero_module()
+        items, _, prefs, _ = self._view()
+        health = (zotero_bridge.readiness(prefs) if zotero_bridge else
+                  dict(state="unavailable", prompt="Zotero 扩展不可用，未核对库存。", next="可关闭联动或补齐扩展。"))
         prefix = "account:zotero:%s:" % self.accounts.active_id
         key = prefix + "unavailable"
         if health["state"] == "ready":
@@ -701,10 +730,13 @@ class Pipeline:
 
     def zotero_step(self):
         """Send the next verified PDF to Zotero (one at a time, in its own thread)."""
-        cfg = zotero_bridge.settings(self.store.snapshot().get("preferences", {}))
-        if not cfg["save"] or not self.zotero_offers or not self.file_base:
+        cfg = self._zotero_config()
+        if not cfg["save"] or not self.file_base:
             return None
         if self.zotero_thread and self.zotero_thread.is_alive():
+            return None
+        zotero_bridge = app_settings.zotero_module()
+        if zotero_bridge is None:
             return None
         items, _, _, _ = self._view()
         todo = zotero_bridge.save_candidates(items)
@@ -715,7 +747,14 @@ class Pipeline:
         return todo[0]["id"]
 
     def zotero_save(self, item_id):
-        cfg = zotero_bridge.settings(self.store.snapshot().get("preferences", {}))
+        cfg = self._zotero_config()
+        if not cfg["save"]:
+            return
+        zotero_bridge = app_settings.zotero_module()
+        if zotero_bridge is None:
+            return
+        if self.zotero_offers is None:
+            self.zotero_offers = zotero_bridge.FileOffers()
         item = self.store.get(item_id) or {}
         state = dict(item.get("zotero") or {})
         state["attempts"] = int(state.get("attempts") or 0) + 1
@@ -776,9 +815,9 @@ class Pipeline:
             return None
         task = app_settings.daily_cap_task(prefs, account, items)
         prefix = "account:daily_cap:%s:" % self.accounts.active_id
-        key = prefix + task["key"] if task else None
+        key = prefix + task["key"] if task and task["requires_user"] else None
         notifier.resolve_inbox(prefix, keep=key)
-        if task:
+        if key:
             notifier.notify("min_bounty", key, "需要用户确认继续花费",
                             task["prompt"] + " " + task["next"] + (" 确认后：" + task["confirmation_command"] if task["confirmation_command"] else ""))
         return task
@@ -816,17 +855,19 @@ class Pipeline:
         active = self.accounts.active_id
         cfg = app_settings.smart(prefs)
         limit, since = cfg["auto_confirm_max"], _time(cfg["auto_confirm_since"])
-        if not app_settings.ai_takeover(prefs, active) or not limit or since is None or not session:
+        if self.store.action_block(active) or not app_settings.ai_takeover(prefs, active) or not limit or since is None or not session:
             return []
         snap = self.store.snapshot()
+        generation = prefs.get("mcp_action_generation", 0)
         by_id = {i["id"]: i for i in items}
         points = account.get("points")
         default = intake.default_reward(prefs, points)
         done = []
         for batch in snap.get("batches", []):
             screened = _time(batch.get("screening_done_at"))
-            if (batch.get("account_id", "default") != active or screened is None or batch.get("confirmed_at")
-                    or batch.get("prompted") or batch.get("ai_auto")):
+            retry_ids = batch.get("auto_retry", [])
+            if (batch.get("account_id", "default") != active or screened is None or batch.get("initializing")
+                    or (not retry_ids and (batch.get("confirmed_at") or batch.get("prompted") or batch.get("ai_auto")))):
                 continue
             try:
                 if screened < since:
@@ -835,32 +876,52 @@ class Pipeline:
                 continue
             # Belt and braces next to Store.add: never auto-confirm a DOI this account already has outside the queue.
             elsewhere = {doi_value(i.get("doi") or "") for i in items if i.get("doi") and stage_of(i) != "queued"}
-            wanted = [iid for iid in batch.get("item_ids", []) if iid in by_id and intake.classify(by_id[iid])["checked"]
+            current = self.store.snapshot()
+            wanted = [iid for iid in (retry_ids or batch.get("item_ids", [])) if iid in by_id
+                      and intake.classify(by_id[iid])["checked"] and not by_id[iid].get("requires_preview")
                       and not by_id[iid].get("recovery_of") and doi_value(by_id[iid].get("doi") or "") not in elsewhere]
             rewards = {iid: by_id[iid].get("request_reward") or default for iid in wanted}
-            cheap = []
-            selected = {}
+            cheap, selected, waits = [], {}, {}
             problem = ""
+            total = 0
             for iid in wanted:
-                if rewards[iid] <= limit:
-                    owner = by_id[iid].get("task_id")
-                    if owner:
-                        subtotal = selected.get(owner, 0)
-                        blocked = task_budget.block(snap, active, "publish:" + iid, rewards[iid], subtotal, confirming=True)
-                        if blocked:
-                            problem = blocked
-                            continue
-                        selected[owner] = subtotal + rewards[iid]
-                    cheap.append(iid)
+                reward = rewards[iid]
+                if type(reward) is not int or reward > limit:
+                    continue
+                owner = by_id[iid].get("task_id")
+                subtotal = selected.get(owner, 0)
+                blocked = task_budget.block(current, active, "publish:" + iid, reward, subtotal, confirming=True)
+                if blocked:
+                    problem = blocked
+                    continue
+                kind, blocked = app_settings.confirmation_block(current, active, total + reward, when=when)
+                if blocked:
+                    problem = blocked
+                    waits[iid] = dict(kind=kind, points=reward, reason=blocked)
+                    continue
+                selected[owner] = subtotal + reward
+                total += reward
+                cheap.append(iid)
             ask = [iid for iid in wanted if iid not in cheap]
             if cheap:
                 try:
-                    intake.confirm(self.store, batch["id"], cheap, {iid: rewards[iid] for iid in cheap}, points, session, active)
+                    intake.confirm(self.store, batch["id"], cheap, {iid: rewards[iid] for iid in cheap}, points, session, active,
+                                   authority=(self.accounts, generation, cfg), background=True, when=when)
                 except ValueError as exc:
                     problem, ask, cheap = str(exc), ask + cheap, []
-            for iid in cheap:
-                self.store.update(iid, request_mcp_auto_publish=True, request_auto_confirmed=True)
-            intake.mark(self.store, batch["id"], active, ai_auto=dict(time=clock(), confirmed=cheap, ask=ask, limit=limit, problem=problem[:200]))
+            with self.store.lock:
+                live = self.store.data.get("preferences", {})
+                if (self.accounts.active_id != active or generation != live.get("mcp_action_generation", 0)
+                        or not app_settings.ai_takeover(live, active) or cfg != app_settings.smart(live)):
+                    break
+                if retry_ids and not cheap and all(by_id[iid].get("confirmation_wait") == waits.get(iid) for iid in retry_ids if iid in by_id):
+                    continue
+                with self.store.transaction() as data:
+                    for target in data["items"]:
+                        if target["id"] in waits and not target.get("request_confirmed"):
+                            target["confirmation_wait"] = waits[target["id"]]
+                    intake.mark(self.store, batch["id"], active, auto_retry=[key for key, w in waits.items() if w["kind"] == "daily_cap"],
+                                ai_auto=dict(time=clock(), confirmed=cheap, ask=ask, limit=limit, problem=problem[:200]))
             if cheap:
                 self.store.event("AI 接管：%d 篇（每篇不超过 %d 积分）已自动确认求助。" % (len(cheap), limit), kind="intake", batch_id=batch["id"])
             if ask:
@@ -884,6 +945,8 @@ class Pipeline:
         if self.agent.busy or not self.agent.commands.empty():
             return None
         items, account, prefs, session = self._view()
+        if self.store.action_block(self.accounts.active_id):
+            return None
         if not prefs.get("mcp_website_actions") or prefs.get("mcp_actions_account", "default") != self.accounts.active_id:
             return None
         if any(stage_of(i) == "downloading" for i in items):
@@ -892,9 +955,18 @@ class Pipeline:
         live = ("queued", "submitted", "fulfilled", "awaiting_decision")
         if takeover:
             adopted = [i["id"] for i in items if i.get("request_confirmed") is True and i.get("request_mcp_auto_publish") is not True
-                       and stage_of(i) in live and not i.get("publish_blocked")]
-            for iid in adopted:
-                self.store.update(iid, request_mcp_auto_publish=True)
+                       and stage_of(i) in live and not i.get("publish_blocked") and not i.get("resume_required")
+                       and not i.get("requires_preview")]
+            if adopted:
+                with self.store.transaction() as data:
+                    latest = data.get("preferences", {})
+                    if (latest.get("mcp_action_generation", 0) != prefs.get("mcp_action_generation", 0)
+                            or not app_settings.ai_takeover(latest, self.accounts.active_id)):
+                        return None
+                    for target in data["items"]:
+                        if target["id"] in adopted and target.get("request_confirmed") and not target.get("resume_required"):
+                            target["request_mcp_auto_publish"] = True
+                    self.store.save()
             if adopted:
                 items, account, prefs, session = self._view()
         current_time = when or datetime.now().astimezone()
@@ -907,7 +979,7 @@ class Pipeline:
                 planned = step("download", target, "下载应助文件", False, _title(target) + "已有应助文件")
                 return planned if self.execute(dict(planned, mcp_authorized=True, mcp_auto=False)) else None
         targets = [i for i in items if i.get("request_mcp_auto_publish") is True and i.get("request_confirmed") is True
-                   and stage_of(i) in live]
+                   and stage_of(i) in live and not i.get("resume_required") and not i.get("requires_preview")]
         if not targets:
             return None
         settings = dict(prefs, pipeline_auto_publish=True, pipeline_rules_version=PIPELINE_RULES_VERSION,
@@ -987,7 +1059,8 @@ class Pipeline:
         finally:
             self.oa_running = None
             try:
-                self.screen_step()
+                if not self.stopped.is_set():
+                    self.screen_step()
             except Exception:
                 pass
 
@@ -1013,7 +1086,9 @@ class Pipeline:
         try:
             if human:
                 res = oa_fetch.human_fetch(old.get("manual_url"), dest, profile)
-                res = dict(old, status=res["status"], source=res.get("source"), attempts=(old.get("attempts") or []) + res["attempts"])
+                version = next((link.get("version") for link in old.get("links", [])
+                                if link.get("url") == old.get("manual_url")), None)
+                res = dict(old, version=version, status=res["status"], source=res.get("source"), attempts=(old.get("attempts") or []) + res["attempts"])
             elif lookup_only:
                 res = oa_fetch.lookup_only(item["doi"], email, core_api_key=core_key, cache_root=store.root)
             else:
@@ -1034,7 +1109,8 @@ class Pipeline:
         check = dict(status=res["status"], oa_status=res.get("oa_status"), is_oa=res.get("is_oa"), license=res.get("license"),
                      source=res.get("source"), attempts=(res.get("attempts") or [])[-40:], manual_url=res.get("manual_url"), time=clock(),
                      links=res.get("links") or old.get("links") or [], landing_url=res.get("landing_url") or old.get("landing_url"),
-                     version=res.get("version") or old.get("version"), cached=bool(res.get("cached")), fetched_at=res.get("fetched_at") or old.get("fetched_at"))
+                     version=res.get("version") if res["status"] == "downloaded" else res.get("version") or old.get("version"),
+                     cached=bool(res.get("cached")), fetched_at=res.get("fetched_at") or old.get("fetched_at"))
         title = (item.get("title") or item.get("doi") or "")[:40]
         if res["status"] != "downloaded":
             fields = dict(oa_check=check)
@@ -1191,6 +1267,8 @@ class Pipeline:
 
     def execute(self, planned):
         if planned["requires_user"] or planned["action"] in self.PASSIVE:
+            return False
+        if planned["action"] in ("publish", "prepare", "adopt", "reject", "download") and self.store.action_block(self.accounts.active_id):
             return False
         if planned["action"] in ("publish", "prepare"):
             target = self.store.get(planned["item_id"])

@@ -37,30 +37,12 @@ def assist_id(url):
 
 class AccountMixin:
     def login(self, _, credentials=None):
+        if credentials:
+            raise ValueError("请本人在登录窗口完成登录")
         self.ensure(interactive=True)
         with self.throttled():
             self.open_page(BASE + "/site/login")
-        if not credentials:
-            self.store.event("已打开独立浏览器，可自行登录，也可在软件中输入账号密码自动登录。")
-            return
-        if "/site/login" not in self.page.url:
-            self.store.update_account(account_id=self.accounts.active_id, last_login_time=now())
-            self.store.event("独立浏览器已有登录状态，可同步本人求助。")
-            return
-        self.page.get_by_role("combobox", name="登录邮箱（必填）").fill(credentials["email"])
-        self.page.get_by_role("textbox", name="登录密码（必填）").fill(credentials["password"])
-        self.page.get_by_role("button", name="登录", exact=True).click()
-        try:
-            self.page.wait_for_url(lambda url: "/site/login" not in str(url), timeout=45000)
-        except Exception:
-            body = self.page.locator("body").inner_text()
-            if "邮箱或密码错误" in body:
-                raise ValueError("登录失败：邮箱或密码错误。请核对后重试。")
-            raise ValueError("登录未完成，请查看独立浏览器中的验证码、验证提示或网络状态。软件不会自动重试密码。")
-        if "/site/" in self.page.url:
-            raise ValueError("登录需要额外确认，请在独立浏览器中完成后再同步")
-        self.store.update_account(account_id=self.accounts.active_id, last_login_time=now())
-        self.store.event("账号密码登录成功，登录状态仅保留在本机独立浏览器中。可同步本人求助。")
+        self.store.event("已打开独立浏览器，请本人完成登录和验证码，再运行 kytdl sync。")
 
     def signin(self, _):
         self.goto("/")
@@ -155,17 +137,22 @@ class AccountMixin:
                 return rows, partial
             current_page = min(remaining)
             current_url = remaining.pop(current_page)
-            self.goto(current_url)
-            if assist_page_number(self.page.url) != current_page:
+            try:
+                self.goto(current_url)
+                if assist_page_number(self.page.url) != current_page:
+                    return rows, partial
+                self.page.locator("table").wait_for()
+            except Exception:
                 return rows, partial
-            self.page.locator("table").wait_for()
             visited.add(current_page)
 
     def sync(self, _):
         # Record the attempt first so a failing sync is not retried on every scheduler tick.
         account_id = self.accounts.active_id
         started = datetime.now().astimezone().isoformat()
-        self.store.update_account(account_id=account_id, last_sync_time=started)
+        self.store.update_account(account_id=account_id, last_sync_time=started,
+                                  site_gate_sync_issue="未完成全量同步，暂停发布。请运行 kytdl sync 重试",
+                                  recovery_sync=None)
         revision = app_settings.points_revision(self.store, account_id)
         self.goto("/my/assist-my")
         self.page.locator("table").wait_for()
@@ -174,15 +161,19 @@ class AccountMixin:
         except Exception:
             points = None
         balance_synced = points is not None and app_settings.refresh_points(self.store, account_id, points, revision)
-        follow_pages = account_publish_gate(self.store.snapshot(), account_id)["blocked"]
-        rows, coverage_issue = self.read_assist_listing(account_id, follow_pages=follow_pages)
+        rows, coverage_issue = self.read_assist_listing(account_id, follow_pages=True)
 
+        if self.accounts.active_id != account_id:
+            raise PreconditionError("同步时账户已改变，已暂停")
         registered = {assist_id(i.get("assist_url") or ""): i["id"] for i in self.store.snapshot()["items"]
                       if i.get("account_id", "default") == account_id and i.get("assist_url")}
+        if coverage_issue:
+            # A partial listing cannot prove that an unknown title is unique.
+            self.store.update_account(account_id=account_id, site_gate_sync_issue=coverage_issue)
         unknown_titles = Counter(normalize(title) for request_id, (title, _, _) in rows.items() if request_id not in registered)
         for request_id, (title, url, state) in rows.items():
             mine = registered.get(request_id)
-            if not mine and unknown_titles[normalize(title)] == 1:
+            if not mine and not coverage_issue and unknown_titles[normalize(title)] == 1:
                 # Only an unbound row and a unique same-title local action can confirm the attempted publication.
                 mine = self.match_published(title, url, account_id)
                 if mine and not self.complete_publication(mine, url, account_id, balance_synced=balance_synced):
@@ -206,11 +197,12 @@ class AccountMixin:
             except Exception:
                 points = None
             balance_synced = points is not None and app_settings.refresh_points(self.store, account_id, points, revision)
-        if coverage_issue:
-            self.store.update_account(account_id=account_id, site_gate_sync_issue=coverage_issue)
-        else:
-            self.store.update_account(account_id=account_id, last_sync_success_time=started, site_gate_sync_issue=None)
-        self.store.event(f"已同步 {len(rows)} 条求助，未打开登录窗口。" + (f"当前积分 {points}。" if balance_synced else ""))
+        if not coverage_issue:
+            recovery = self.store.snapshot().get("recovery")
+            verified = {"recovery_sync": recovery["id"]} if recovery and balance_synced else {}
+            self.store.update_account(account_id=account_id, last_sync_success_time=started, site_gate_sync_issue=None, **verified)
+        self.store.event(f"已同步 {len(rows)} 条求助，未打开登录窗口。" + (f"当前积分 {points}。" if balance_synced else "")
+                         + (coverage_issue or ""), kind="needs_action" if coverage_issue else "sync", account_id=account_id)
 
     def complete_publication(self, item_id, url, account_id, *, check=None, balance_synced=False):
         """Attach the website request and settle its reward in the same durable queue update."""

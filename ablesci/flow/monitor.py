@@ -8,8 +8,9 @@ from datetime import datetime
 
 from ablesci.website.browser_agent import SessionExpired
 from ablesci.flow.notifications import Notifier
-from ablesci.flow import settings as app_settings
-from ablesci.flow.pipeline import FULFILLED, PIPELINE_RULES_VERSION, _auto_adopt_ok, ai_adopt_ok, ai_review_task, local_match_ok, has_session, stage_of, retry_due_items, site_gate_ack_pending
+from ablesci.flow import fulfillment, settings as app_settings
+from ablesci.flow.core import retracted_dois
+from ablesci.flow.pipeline import FULFILLED, automatic_pending, ai_review_task, has_session, stage_of, retry_due_items, site_gate_ack_pending
 
 MONITOR_DEFAULTS = dict(enabled=False, hot_enabled=True, hot_fast_seconds=30, hot_fast_min=5, normal_min=10)
 MONITOR_RANGES = dict(hot_fast_seconds=(20, 120), hot_fast_min=(1, 15), normal_min=(10, 60))
@@ -133,6 +134,7 @@ class Monitor:
     def __init__(self, store, accounts, agent, pipeline=None, notifier=None, clock=time.time, start=True, poll=POLL_SECONDS):
         self.store, self.accounts, self.agent, self.pipeline = store, accounts, agent, pipeline
         self.notifier = notifier or Notifier(store)
+        self._delivery_checks = {}
         self.clock = clock
         self.poll = poll
         self.lock = threading.RLock()
@@ -200,8 +202,8 @@ class Monitor:
         pending = self.pending_count()
         return "待处理 %d 条" % pending if pending else "监控中"
 
-    def public(self):
-        snapshot = self.store.snapshot()
+    def public(self, snapshot=None):
+        snapshot = snapshot if snapshot is not None else self.store.snapshot()
         cfg = monitor_settings(snapshot.get("preferences", {}))
         items = self.items(snapshot)
         now = self.clock()
@@ -211,8 +213,11 @@ class Monitor:
         pending_ack = site_gate_ack_pending(account)
         due = self.next_due if (cfg["enabled"] or takeover) and not (self.login_required or pending_ack) else None
         iso = lambda t: datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds") if t else None
-        return dict(enabled=cfg["enabled"] or takeover, ai_takeover=takeover, label=self.label(), login_required=self.login_required,
-                    session=self.has_session(snapshot), pending=self.pending_count(items),
+        pending = self.pending_count(items)
+        label = ("需登录" if self.login_required else "已暂停" if not (cfg["enabled"] or takeover)
+                 else "待处理 %d 条" % pending if pending else "监控中")
+        return dict(enabled=cfg["enabled"] or takeover, ai_takeover=takeover, label=label, login_required=self.login_required,
+                    session=self.has_session(snapshot), pending=pending,
                     next_sync_at=iso(due), last_sync_at=iso(self.last_sync),
                     interval_seconds=choice["seconds"], band=choice["band"],
                     reason="等待在科研通确认应助提示后手动同步" if pending_ack else choice["reason"], failures=self.failures,
@@ -426,19 +431,43 @@ class Monitor:
 
     def auto_adopt_pending(self, item, prefs):
         """Under AI takeover a fully matching answer to a confirmed paper is adopted by the scheduler on its next pass."""
-        if not (self.takeover(prefs) and item.get("request_confirmed") is True and item.get("request_mcp_auto_publish") is True):
-            return False
-        forced = dict(prefs, pipeline_auto_adopt=True, pipeline_rules_version=PIPELINE_RULES_VERSION, rejection_mode="manual")
-        return _auto_adopt_ok(item, forced) or ai_adopt_ok(item) or local_match_ok(item)
+        return automatic_pending(item, prefs, self.accounts.active_id)
+
+    def delivery_issue(self, item, warnings):
+        """Revalidate delivery before a notice. Do not render or hash historical files every tick."""
+        if problem := fulfillment.evidence_problem(item):
+            return problem
+        if item.get("doi") in warnings:
+            return "文献有撤稿提示，请本人复核"
+        try:
+            path = (self.store.root / item["pdf"]).resolve()
+            if not path.is_relative_to(self.store.root.resolve()):
+                return "文件不在交付目录内"
+            info = path.stat()
+        except (ValueError, OSError, RuntimeError):
+            return "原始 PDF 不可读"
+        signature = (path, info.st_size, info.st_mtime_ns, item["verification"]["sha256"])
+        cached = self._delivery_checks.get(item["id"])
+        if not cached or cached[0] != signature:
+            result = fulfillment.evaluate(self.store, item, warnings=warnings)
+            cached = self._delivery_checks[item["id"]] = (signature, result.get("reason", ""))
+        return cached[1]
 
     def scan(self, items):
         """Notify about items that now need the person (deduplicated per item and kind)."""
         prefs = self.prefs()
-        mcp_batches = {b.get("id") for b in self.store.snapshot().get("batches", []) if b.get("origin") == "mcp"}
+        snapshot = self.store.snapshot()
+        warnings = retracted_dois(snapshot)
+        mcp_batches = {b.get("id") for b in snapshot.get("batches", []) if b.get("origin") == "mcp"}
         for item in items:
             stage, iid = stage_of(item), item["id"]
             title = "《%s》" % (item.get("title") or item.get("doi") or "?")[:40]
             verdict = (item.get("verification") or {}).get("status")
+            if stage == "done" and item.get("pdf"):
+                issue = self.delivery_issue(item, warnings)
+                if issue:
+                    self.notifier.notify("needs_action", iid, "文件待复核", title + issue + f"。kytdl result {iid} --json")
+                    continue
             # An attempted action is written before the website confirms it. While the worker
             # is still running it is progress, not yet a request for human intervention.
             in_flight = bool(self.agent.busy and any((item.get(k) or {}).get("status") == "attempted"
@@ -464,9 +493,9 @@ class Monitor:
             elif stage == "awaiting_decision" and item.get("source") == "website":
                 if self.auto_adopt_pending(item, prefs):
                     pass   # AI takeover adopts it within a scheduler pass; the person hears once, after the adoption
-                elif verdict == "identity_match":
+                elif verdict == "identity_match" and not self.delivery_issue(item, warnings):
                     self.notifier.notify("download_ok", iid, "下载完成", title + "已下载并核对通过，待采纳。")
-                elif not _auto_adopt_ok(item, prefs):
+                else:
                     self.notifier.notify("needs_action", iid, "需处理", title + "核对未通过或需确认，请采纳或驳回。")
             else:
                 self.notifier.reset(iid, "needs_action")
@@ -478,7 +507,7 @@ class Monitor:
                 self.notifier.notify("needs_human", iid, "需人工验证", title + "的免费全文页面需人工验证。")
             else:
                 self.notifier.reset(iid, "needs_human")
-            if item.get("done_via") == "oa" and status == "downloaded":
+            if stage == "done" and item.get("pdf") and item.get("done_via") == "oa" and status == "downloaded":
                 self.notifier.notify("oa_ok", iid, "免费全文已下载", title + "已下载并核对免费全文。")
             elif stage == "done" and item.get("done_via") == "local_library" and item.get("pdf"):
                 self.notifier.notify("download_ok", iid, "已取得本地归档", title + "已取得核对通过的本地归档 PDF。")

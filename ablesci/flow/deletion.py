@@ -38,6 +38,14 @@ def fmt(dt):
     return dt.astimezone().strftime("%Y-%m-%d %H:%M")
 
 
+def expired(item):
+    """Project the deadline even if the background sweeper has not run yet."""
+    if item.get("site_file_deleted"):
+        return True
+    found = completion(item) if is_completed(item) else None
+    return bool(found and datetime.now().astimezone() >= found[0] + DELETE_AFTER)
+
+
 def view(item):
     """Per-item deletion info for the UI: state none|pending|scheduled|deleted."""
     if item.get("source") != "website":

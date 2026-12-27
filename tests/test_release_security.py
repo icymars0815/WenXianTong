@@ -124,7 +124,7 @@ class ContinuationBoundaryTests(unittest.TestCase):
         agent.worker.submit.assert_called_once_with(self.iid, {}, authority={"mcp_scope": agent._mcp_scope})
 
     def test_stop_api_pauses_mcp_and_global_pipeline(self):
-        from test_harness import start, stop
+        from tests.helpers import start, stop
         from ablesci.cli.kytdl_client import Client
         with tempfile.TemporaryDirectory() as folder:
             server = start(folder, permission=True)

@@ -7,7 +7,7 @@ from ablesci.flow import intake, task_budget, lookups
 from ablesci.website import publish_policy as pp
 from ablesci.website import reference_check
 from ablesci.flow import settings as app_settings
-from ablesci.flow.core import doi_value, now
+from ablesci.flow.core import doi_value, now, retracted_dois
 from ablesci.papers.metadata import fetch_metadata
 from ablesci.flow.pipeline import stage_of, account_publish_gate, publish_retry_waiting
 from ablesci.website.agent_common import PreconditionError, RetryScheduled
@@ -220,7 +220,54 @@ class PublishMixin:
         if native_notice.get("refused") or self.publish_gate_layers():
             raise _SiteGateRefused(native_notice.get("acknowledged", False))
 
-    def confirm_quick_tip(self, account_id, native_notice):
+    def check_publication(self, original, account_id, attempt):
+        """The browser can wait on more than one confirmation after the initial form."""
+        with self.store.lock:
+            data = self.store.data
+            iid = original["id"]
+            item = self.assert_site_action(iid, account_id)
+            self.assert_publish_gate(data, account_id)
+            prefs = data.get("preferences", {})
+            account = data.get("account_metrics", {}).get(account_id, {})
+            key = app_settings.publish_spend_key(iid)
+            reserved = (account.get("spend_pending") or {}).get(key, {})
+            reward = attempt["point"]
+            if (item.get("publish_action") != attempt or item.get("assist_url")
+                    or attempt["generation"] != prefs.get("mcp_action_generation", 0)
+                    or reserved.get("point") != reward or reserved.get("day") != datetime.now().astimezone().date().isoformat()
+                    or any(item.get(k) != original.get(k) for k in
+                           ("account_id", "title", "doi", "submitted_reference", "request_confirmed", "request_reward"))):
+                raise PreconditionError("求助授权或待核实金额已变化，已停止")
+            problem = (task_budget.block(data, account_id, key, reward)
+                       or app_settings.cap_block(prefs, account, 0)
+                       or app_settings.balance_reserve_block(data, account_id, key, reward))
+            if problem:
+                raise PreconditionError(problem)
+            self.check_publish_consent(item, prefs, reward)
+
+    def check_publish_consent(self, item, prefs, reward):
+        if item.get("task_mode") in ("local", "free"):
+            raise PreconditionError("任务只允许免费获取，未发布")
+        if item.get("requires_preview") or item.get("resume_required"):
+            raise PreconditionError("这篇文献尚未获准发布，请先重新预览确认")
+        if item.get("request_auto_confirmed") and (not app_settings.ai_takeover(prefs, self.accounts.active_id)
+                or reward > app_settings.smart(prefs)["auto_confirm_max"]):
+            raise PreconditionError("免确认额度已调整，未继续操作")
+        if item.get("task_id"):
+            task = self.store.data.get("tasks", {}).get(item["task_id"], {})
+            batch = intake.find_batch(self.store, item["task_id"])
+            if task.get("export_error") or (batch and batch.get("initializing")):
+                raise PreconditionError("任务交付被暂停，请先核对交付目录")
+            if not item.get("request_confirmed"):
+                raise PreconditionError("任务尚未确认悬赏，未发布")
+        try:
+            intake.check_library(self.store, [item])
+        except ValueError as exc:
+            raise PreconditionError(str(exc)) from exc
+        if (intake.classify(item)["retracted"] or doi_value(item.get("doi") or "") in retracted_dois(self.store.data)) and not item.get("reviewed_retraction"):
+            raise PreconditionError("文献有撤稿提示，请本人核实并重新预览确认")
+
+    def confirm_quick_tip(self, account_id, native_notice, original, attempt):
         """Confirm '直接提交' only after every check has passed."""
         for _ in range(4):
             self.check_publish_notices(native_notice)
@@ -231,7 +278,7 @@ class PublishMixin:
                     button = layer.locator(".layui-layer-btn a", has_text="直接提交")
                     if button.count() != 1:
                         return "出现“快捷提示”，但未找到唯一的“直接提交”按钮，未提交"
-                    self.assert_publish_gate(self.store.snapshot(), account_id)
+                    self.check_publication(original, account_id, attempt)
                     button.first.click()
                     return ""
             self.page.wait_for_timeout(500)
@@ -242,12 +289,16 @@ class PublishMixin:
 
         def reserve(data, item):
             nonlocal blocked
-            self.assert_mcp_authority()
+            self.assert_site_action(item_id, account_id)
+            self.check_publish_consent(item, data.get("preferences", {}), reward)
+            attempt["generation"] = data.get("preferences", {}).get("mcp_action_generation", 0)
+            if original is not None and original.get("_start_generation", attempt["generation"]) != attempt["generation"]:
+                raise PreconditionError("发布前授权已改变，请重新核对")
             if item.get("publish_action") or item.get("assist_url") or stage_of(item) != "queued":
                 raise PreconditionError("仅可发布尚未发布、未尝试过的本地求助")
             # The form and any second confirmation dialog can outlive the user's original authorization.
             if original is not None and any(item.get(k) != original.get(k) for k in
-                                            ("account_id", "doi", "request_confirmed", "request_reward")):
+                                            ("account_id", "title", "submitted_reference", "doi", "request_confirmed", "request_reward")):
                 raise PreconditionError("求助条目或悬赏授权已变更，未提交")
             self.assert_publish_gate(data, account_id)
             prefs = data.get("preferences", {})
@@ -302,6 +353,7 @@ class PublishMixin:
         snapshot = self.store.snapshot()
         self.assert_publish_gate(snapshot, account_id)
         prefs = snapshot.get("preferences", {})
+        item["_start_generation"] = prefs.get("mcp_action_generation", 0)
         doi = doi_value(item.get("doi", ""))
         check = dict(expected_doi=doi, item_title=item.get("title", ""))
         if not doi:
@@ -312,6 +364,13 @@ class PublishMixin:
 
         ref_title = self.require_verified_reference(item, check)
         check["reference_title"] = ref_title
+        current = self.store.snapshot()
+        if doi in retracted_dois(current) and not item.get("reviewed_retraction"):
+            self.publish_stop(item_id, "retracted", "文献有撤稿提示，请本人核实后重新预览", check)
+        try:
+            intake.check_library(self.store, [item])
+        except ValueError as exc:
+            self.publish_stop(item_id, "library_check", str(exc), check)
         block = pp.auto_publish_block([ref_title], doi)
         if block:
             self.publish_stop(item_id, "not_auto", block, check)
@@ -446,8 +505,9 @@ class PublishMixin:
             with self.throttled(), self.native_publish_notices() as native_notice:
                 with page.expect_response(lambda r: "check-before-assist-create" in r.url, timeout=30000) as info:
                     attempt = self.reserve_publication(item_id, account_id, reward, close_at, check, points, original=item)
+                    self.check_publication(item, account_id, attempt)
                     submit.click()
-                    tip_error = self.confirm_quick_tip(account_id, native_notice)
+                    tip_error = self.confirm_quick_tip(account_id, native_notice, item, attempt)
                     if tip_error:
                         raise _TipError(tip_error)
             self.check_publish_notices(native_notice)
@@ -546,6 +606,7 @@ class PublishMixin:
                                                 dict(check, reward=needed), points, original=item)
             try:
                 with self.native_publish_notices() as native_notice:
+                    self.check_publication(item, account_id, attempt)
                     button.first.click()
                     self.check_publish_notices(native_notice)
                     if native_notice.get("other"):

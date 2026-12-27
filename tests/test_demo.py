@@ -139,12 +139,12 @@ class LocalApiTests(unittest.TestCase):
         with assert_http_error(self, 400):
             self.post("preferences", {"allow_paid_fallback": "false"})
 
-    def test_auto_rejection_requires_rule_confirmation(self):
-        with assert_http_error(self, 400):
-            self.post("preferences", {"rejection_mode": "auto"})
-        self.post("preferences", {"rejection_mode": "auto", "rejection_rules_version": RULES_VERSION}).close()
-        self.assertEqual("auto", self.server.store.snapshot()["preferences"]["rejection_mode"])
+    def test_auto_rejection_is_no_longer_configurable(self):
+        for payload in ({"rejection_mode": "auto"}, {"rejection_mode": "auto", "rejection_rules_version": RULES_VERSION}):
+            with assert_http_error(self, 400):
+                self.post("preferences", payload)
         self.post("preferences", {"rejection_mode": "manual"}).close()
+        self.assertEqual("manual", self.server.store.snapshot()["preferences"]["rejection_mode"])
 
     def test_manual_rejection_rejects_imported_item(self):
         self.post("import", {"text": "A local paper"}).close()
@@ -200,26 +200,26 @@ class LocalApiTests(unittest.TestCase):
         with assert_http_error(self, 400):
             urlopen(self.base + "/pdf-preview/" + item["id"] + "?page=0")
 
-    def test_credentials_not_persisted_or_returned(self):
-        with patch.object(self.server.agent, "enqueue") as enqueue:
-            self.post("browser", {"action": "login", "email": "demo@example.invalid", "password": "fake-test-password"}).close()
-            self.assertEqual(enqueue.call_args.args[2]["password"], "fake-test-password")
-        self.assertNotIn("fake-test-password", json.dumps(self.server.store.snapshot()))
-        self.assertNotIn("demo@example.invalid", urlopen(self.base + "/api/state").read().decode())
+    def test_credentials_never_go_to_the_browser_or_store(self):
+        with patch.object(self.server.agent, "enqueue") as enqueue, patch.object(self.server.accounts, "vault") as vault:
+            for fields in (dict(email="fixture"), dict(email="fixture", password=""), dict(save_credentials=True)):
+                with assert_http_error(self, 400):
+                    self.post("browser", dict(action="login", **fields))
+            enqueue.assert_not_called()
+            vault.assert_not_called()
 
-    def test_incomplete_credentials_rejected(self):
-        with assert_http_error(self, 400):
-            self.post("browser", {"action": "login", "email": "demo@example.invalid"})
+    def test_login_opens_only_an_interactive_window(self):
+        with patch.object(self.server.agent, "enqueue") as enqueue, patch.object(self.server.accounts, "vault") as vault:
+            self.post("browser", {"action": "login"}).close()
+            enqueue.assert_called_once_with("login", None, None)
+            vault.assert_not_called()
 
-    def test_saved_credentials_are_encrypted_and_can_be_reused(self):
-        with patch.object(self.server.agent, "enqueue") as enqueue:
-            self.post("browser", {"action": "login", "email": "fixture@example.invalid", "password": "fictional-password", "save_credentials": True}).close()
-            self.assertTrue(json.load(urlopen(self.base + "/api/state"))["credentials_saved"])
-            self.post("browser", {"action": "login", "use_saved": True}).close()
-            self.assertEqual("fictional-password", enqueue.call_args.args[2]["password"])
-        self.assertNotIn("fictional-password", urlopen(self.base + "/api/state").read().decode())
-        self.post("forget-credentials").close()
-        self.assertFalse(json.load(urlopen(self.base + "/api/state"))["credentials_saved"])
+    def test_saved_credentials_are_not_loaded_by_legacy_clients(self):
+        with patch.object(self.server.agent, "enqueue") as enqueue, patch.object(self.server.accounts, "vault") as vault:
+            with assert_http_error(self, 400):
+                self.post("browser", {"action": "login", "use_saved": True})
+            enqueue.assert_not_called()
+            vault.assert_not_called()
 
     def test_paste_preview_does_not_import_or_use_ai(self):
         result = json.load(self.post("parse", {"text": "10.1234/test\tFictional paper"}))

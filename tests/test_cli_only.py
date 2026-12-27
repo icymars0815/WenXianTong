@@ -135,7 +135,7 @@ class SpendingCommandTests(unittest.TestCase):
         self.addCleanup(stop, self.server)
         self.server.monitor.close()
         self.server.pipeline.close()
-        self.server.pipeline.thread.join(timeout=2)
+        self.assertFalse(self.server.pipeline.thread.is_alive())
         self.store = self.server.store
         self.client = Client(f"http://127.0.0.1:{self.server.server_port}", self.store.root / ".token")
 
@@ -169,10 +169,10 @@ class SpendingCommandTests(unittest.TestCase):
         self.store.update(excluded, oa_check=dict(status="found"))
         args = ("confirm", "B1", "--reward", "10")
         code, preview = self.run_cli(*args)
-        self.assertEqual((1, 20), (code, preview["estimated_points"]))
+        self.assertEqual((0, 20), (code, preview["estimated_points"]))
         self.assertEqual({first: 10, second: 10}, {r["id"]: r["reward"] for r in preview["papers"]})
         self.assertFalse(self.store.get(first)["request_confirmed"])
-        code, done = self.run_cli(*args, "--confirmed")
+        code, done = self.run_cli(*args, "--preview-id", preview["preview_id"], "--confirmed")
         self.assertEqual((0, 2, 20), (code, done["confirmed"], done["estimated_points"]))
         self.assertEqual([10, 10], [self.store.get(i)["request_reward"] for i in (first, second)])
         self.assertFalse(self.store.get(excluded)["request_confirmed"])
@@ -182,7 +182,7 @@ class SpendingCommandTests(unittest.TestCase):
         for selection in ([], ["--ids", first + ", " + second]):
             for amounts in (["20", second + "=30"], [second + "=30", "20"]):
                 code, preview = self.run_cli("confirm", "B1", *selection, "--reward", amounts[0], "--reward", amounts[1])
-                self.assertEqual((1, 50), (code, preview["estimated_points"]))
+                self.assertEqual((0, 50), (code, preview["estimated_points"]))
                 self.assertEqual({first: 20, second: 30}, {r["id"]: r["reward"] for r in preview["papers"]})
 
     def test_wrong_paper_reward_does_not_requeue_or_reuse_the_old_amount(self):
@@ -193,7 +193,9 @@ class SpendingCommandTests(unittest.TestCase):
         code, _ = self.run_cli("confirm", first, "--reward", second + "=10", "--confirmed")
         self.assertEqual(1, code)
         self.assertEqual(before, self.store.get(first))
-        code, result = self.run_cli("confirm", first, "--reward", "100", "--confirmed")
+        code, preview = self.run_cli("confirm", first, "--reward", "100")
+        self.assertEqual(before, self.store.get(first))
+        code, result = self.run_cli("confirm", first, "--reward", "100", "--preview-id", preview["preview_id"], "--confirmed")
         self.assertEqual((0, 100), (code, result["estimated_points"]))
         self.assertEqual(100, self.store.get(first)["request_reward"])
 
@@ -211,10 +213,15 @@ class WatchTests(unittest.TestCase):
             self.calls += 1
             return snap
 
-        def post(self, path, body=None):
+        def post(self, path, body=None, timeout=None):
             self.posts.append((path, body))
-            if path == "/api/import":
-                return dict(ok=True, batch_id="b1", count=2, skipped_duplicates=0)
+            if path == "/api/mcp/task":
+                issues = self.snapshots[0]["items"][0]["stage"] == "attention"
+                papers = [dict(number=1, id="a", origin="existing" if issues else "new",
+                               status="attention" if issues else "screening"),
+                          dict(number=2, id="b", origin="new", status="screening")]
+                return dict(ok=True, batch_id="b1", task_id="b1", papers=papers, budget={}, mode="auto",
+                            running=1 if issues else 2, needs_action=int(issues))
             if path == "/api/mcp/result":
                 return dict(local_path="D:/x/%s.pdf" % body["id"])
             return dict(ok=True)
@@ -291,12 +298,12 @@ class WatchTests(unittest.TestCase):
 
     def test_get_no_wait_keeps_existing_items_that_need_attention(self):
         client = self.SteppingClient([self.snap("attention", "queued")])
-        with unittest.mock.patch.object(kytdl, "import_source", return_value=dict(batch_id="new", existing_item_ids=["a"], count=1)), \
-                contextlib.redirect_stdout(io.StringIO()) as out:
+        with contextlib.redirect_stdout(io.StringIO()) as out:
             code = kytdl.main(["get", "10.1234/fictional", "--no-wait", "--json"], client)
         reply = json.loads(out.getvalue())
-        self.assertEqual((4, False, "new", "needs_person"),
-                         (code, reply["ok"], reply["batch_id"], reply["papers"][0]["status"]))
+        self.assertEqual((4, "needs_action", "b1", "attention", 1),
+                         (code, reply["code"], reply["batch_id"], reply["papers"][0]["status"], reply["count"]))
+        self.assertEqual(["result", "a", "--json"], reply["next_actions"][0]["args"])
 
     def test_get_no_wait_returns_the_batch_at_once(self):
         client = self.SteppingClient([self.snap("queued", "queued")])
@@ -305,8 +312,9 @@ class WatchTests(unittest.TestCase):
             code = kytdl.main(["get", "10.1/a", "--no-wait", "--json"], client)
         data = json.loads(out.getvalue())
         self.assertEqual((0, "b1"), (code, data["batch_id"]))
-        self.assertIn("kytdl watch b1", data["next"])
-        self.assertEqual(1, client.calls)                           # only the start-up check, no polling
+        self.assertIn("kytdl task watch b1", data["next"])
+        self.assertEqual(1, client.calls)  # startup check, no polling
+        self.assertEqual(["/api/mcp/task"], [path for path, _ in client.posts])
 
     def test_unknown_target_is_a_clear_error(self):
         client = self.SteppingClient([self.snap("queued", "queued")])

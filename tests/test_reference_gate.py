@@ -48,7 +48,8 @@ class ReferenceEvidenceTests(unittest.TestCase):
                 self.assertEqual(list(lookups.CLI_DELAYS), [c.args[0] for c in sleep.call_args_list])
                 self.assertEqual(3, post.call_count)
                 self.assertTrue(all(c.args[0] in ("/api/mcp/reference-check", "/api/mcp/oa-lookup") for c in post.call_args_list))
-        with patch.object(Client, "post", return_value=dict(started=False, retryable=True)) as post:
+        with patch.object(Client, "health", return_value={}), \
+                patch.object(Client, "post", return_value=dict(started=False, retryable=True)) as post:
             args = kytdl.parser().parse_args(["oa", DOI, "--download"])
             args.run(Client(), args)
             post.assert_called_once()

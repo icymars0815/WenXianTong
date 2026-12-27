@@ -33,7 +33,7 @@ class TaskTests(unittest.TestCase):
         self.store, self.pipeline = self.server.store, self.server.pipeline
         self.server.monitor.close()
         self.pipeline.close()
-        self.pipeline.thread.join(2)
+        self.assertFalse(self.pipeline.thread.is_alive())
         self.client = Client(f"http://127.0.0.1:{self.server.server_port}", self.store.root / ".token")
 
     def cli(self, *args, code=0):
@@ -185,17 +185,17 @@ class TaskTests(unittest.TestCase):
     def test_confirmation_changed_title_amount_selection_and_restart_are_refused(self):
         a, b = add_batch(self.server, 2)
         self.cli("confirm", "B1", "--confirmed", code=1)
-        self.cli("confirm", "B1", code=1)
+        self.cli("confirm", "B1")
         self.store.update(a, request_reward=20)
         self.assertIn("重新预览", self.cli("confirm", "B1", "--confirmed", code=1)["error"])
-        self.cli("confirm", "B1", code=1)
+        self.cli("confirm", "B1")
         self.store.update(a, title="New fictional title")
         self.cli("confirm", "B1", "--confirmed", code=1)
-        self.cli("confirm", "B1", code=1)
+        self.cli("confirm", "B1")
         self.cli("confirm", "B1", "--ids", b, "--confirmed", code=1)
         self.assertFalse(any(self.store.get(i)["request_confirmed"] for i in (a, b)))
-        self.cli("confirm", "B1", "--ids", a, code=1)
-        self.assertEqual(20, self.cli("confirm", "B1", "--ids", a, "--confirmed")["estimated_points"])
+        preview = self.cli("confirm", "B1", "--ids", a)
+        self.assertEqual(20, self.cli("confirm", "B1", "--ids", a, "--preview-id", preview["preview_id"], "--confirmed")["estimated_points"])
 
     def test_inbox_ack_cannot_swallow_other_pages_or_new_results(self):
         notifier = self.pipeline.notifier
@@ -214,8 +214,8 @@ class TaskTests(unittest.TestCase):
 
     def test_different_previews_require_the_displayed_receipt(self):
         a, b = add_batch(self.server, 2)
-        first = self.cli("confirm", "B1", "--ids", a, code=1)
-        second = self.cli("confirm", "B1", "--ids", b, code=1)
+        first = self.cli("confirm", "B1", "--ids", a)
+        second = self.cli("confirm", "B1", "--ids", b)
         self.assertNotEqual(first["preview_id"], second["preview_id"])
         self.cli("confirm", "B1", "--ids", b, "--confirmed", code=1)
         self.cli("confirm", "B1", "--ids", b, "--confirmed", "--preview-id", first["preview_id"], code=1)

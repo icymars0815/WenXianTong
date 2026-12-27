@@ -76,6 +76,10 @@ class FakeService(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/":
             return self.send(200, b'<script>const TOKEN="fake-token";let state={}</script>', "text/html")
+        if self.path == "/api/status":
+            return self.send(200, dict(papers=1, attention={}, about={"version": "x"}))
+        if self.path == "/api/health":
+            return self.send(200, dict(ok=True, active_account_id="default", confirmation_receipts=True))
         if self.path == "/api/state":
             return self.send(200, self.state)
         self.send(404, {"error": "nope"})
@@ -85,8 +89,9 @@ class FakeService(BaseHTTPRequestHandler):
         FakeService.posts.append((self.path, body, self.headers.get("X-Demo-Token")))
         if self.path == "/api/mcp/result":
             return self.send(403, {"error": "当前账户未开启 MCP 科研通操作权限", "reason": "permission_denied"})
-        if self.path == "/api/import":
-            return self.send(200, {"ok": True, "batch_id": "bb1", "count": 1, "item_ids": ["p1"], "skipped_duplicates": 0})
+        if self.path == "/api/mcp/task":
+            return self.send(200, dict(ok=True, task_id="bb1", batch_id="bb1", mode="free", budget={}, running=1,
+                                       papers=[dict(number=1, id="p1", status="screening", origin="new")]))
         if self.path == "/api/monitor":
             return self.send(200, {"ok": True})
         self.send(400, {"error": "business problem"})
@@ -148,7 +153,11 @@ class CliTests(unittest.TestCase):
             code, out, _ = self.run_cli("import", str(path), "--json")
             self.assertEqual(0, code)
             self.assertEqual("bb1", json.loads(out)["batch_id"])
-            self.assertEqual("fake-token", FakeService.posts[-1][2])
+            route, body, token = FakeService.posts[-1]
+            self.assertEqual("fake-token", token)
+            self.assertEqual(("/api/mcp/task", "create", "free", 0, True),
+                             (route, body["action"], body["mode"], body["budget"], body["no_paid_download"]))
+            self.assertTrue(body["request_id"])
             code, out, _ = self.run_cli("import", str(Path(folder) / "none.txt"), "--json")
             self.assertEqual(1, code)
 

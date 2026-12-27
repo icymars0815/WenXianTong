@@ -1,6 +1,7 @@
 """Small client for the local background service API (127.0.0.1 only), used by ablesci/cli/kytdl.py.
 No business logic lives here: it reads the per-run token from data/.token, posts JSON, and offers one long-poll helper."""
 import json
+from http.client import HTTPException
 import os
 import time
 from pathlib import Path
@@ -11,7 +12,8 @@ from urllib.request import Request, urlopen
 DEFAULT_BASE = "http://127.0.0.1:8769"
 POLL_SECONDS = 2
 WAIT_MAX_SECONDS = 600
-NOT_RUNNING = "后台服务没有运行：先执行 kytdl start 启动"
+NOT_RUNNING = "后台服务未响应，请先用 kytdl status 核对，未启动时运行 kytdl start"
+OLD_SERVICE = "本机后台不支持当前版本的确认保护。请等在途操作结束，运行 kytdl stop，再运行 kytdl start。"
 TOKEN_PATH = Path(__file__).resolve().parents[2] / "data" / ".token"
 
 
@@ -42,6 +44,7 @@ class Client:
         self.base = check_base((base or os.environ.get("ABLESCI_LOCAL_URL") or DEFAULT_BASE).rstrip("/"))
         self.token_path = Path(token_path or os.environ.get("ABLESCI_TOKEN_FILE") or TOKEN_PATH)
         self._token = None
+        self._compatible = False
 
     def token(self, fresh=False):
         if self._token is None or fresh:
@@ -69,20 +72,45 @@ class Client:
             except ValueError:
                 info = {}
             raise ApiError(info.get("error", "Local request failed"), exc.code, info.get("reason", "")) from None
-        except (URLError, OSError):
+        except (URLError, OSError, HTTPException, json.JSONDecodeError):
             raise ServiceDown(NOT_RUNNING) from None
 
     def get(self, path, timeout=30):
         return self._send(path, None, timeout)
 
     def post(self, path, body=None, timeout=30):
+        # An old resident server may ignore preview_id or reuse saved login details.
+        # Explicit shutdown must still work during an upgrade.
+        if path != "/api/shutdown" and not self._compatible:
+            self.health()
         try:
             return self._send(path, {} if body is None else body, timeout)
         except ApiError as exc:
             if exc.status == 403 and not exc.reason:   # token changed after a service restart: refresh once
+                self._compatible = False
+                if path != "/api/shutdown":
+                    self.health()
                 self.token(fresh=True)
                 return self._send(path, {} if body is None else body, timeout)
             raise
+
+    def _service_info(self, path):
+        try:
+            return self.get(path, timeout=5 if path == "/api/health" else 30)
+        except ApiError as exc:
+            if exc.status == 404:
+                raise ApiError(OLD_SERVICE, 409, "service_update_required") from None
+            raise
+
+    def status(self):
+        return self._service_info("/api/status")
+
+    def health(self):
+        info = self._service_info("/api/health")
+        self._compatible = info.get("confirmation_receipts") is True
+        if not self._compatible:
+            raise ApiError(OLD_SERVICE, 409, "service_update_required")
+        return info
 
     def state(self):
         return self.get("/api/state")
@@ -97,6 +125,8 @@ def item_states(item, state):
     if ("attention" in names and (item.get("publish_action") or {}).get("status") == "attempted"
             and (item.get("publish_check") or {}).get("kind") == "submitting" and state.get("busy")):
         names = {"publishing"}
+    if "done" in names and (item.get("acquisition") or {}).get("code") in ("file_needs_review", "completed_without_file"):
+        return {"attention", "needs_check"}
     if item.get("pdf"):
         names.add("downloaded")
     check = item.get("oa_check") or {}
@@ -144,6 +174,11 @@ def wait_until(client, target_id, until, timeout=60, poll=None, sleep=time.sleep
             return dict(ok=False, reason="not_found", target=target_id, events=events)
         waited = round(clock() - start, 1)
         hit = sorted(wanted & names)
+        if hit and kind == "paper" and "done" in names and isinstance(client, Client):
+            verified = client.post("/api/mcp/result", {"id": target_id})
+            if verified.get("deliverable") is False:
+                names = {"attention", verified.get("delivery_status") or "needs_check"}
+                hit = sorted(wanted & names)
         stop = sorted({"attention", "needs_human"} & names - wanted) if kind == "paper" else []
         if hit or stop or waited >= timeout:
             return dict(ok=True, kind=kind, reached=bool(hit), states=sorted(names), matched=hit,

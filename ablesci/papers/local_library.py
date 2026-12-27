@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from ablesci.flow.core import DOI_RE, doi_value, normalize, now, review_blockers, site_url
+from ablesci.flow.core import DOI_RE, doi_value, normalize, now, review_blockers, site_url, item_retracted
 from ablesci.website.download_lines import safe_filename
 from ablesci.website.reference_check import author_matches, title_agrees
 
@@ -250,7 +250,7 @@ def tracking_key(item):
     pdf = item.get("pdf")
     verification = item.get("verification") or {}
     digest = verification.get("sha256")
-    if not source or not isinstance(pdf, str) or not pdf or not isinstance(digest, str) or not _SHA.fullmatch(digest):
+    if item_retracted(item) or not source or not isinstance(pdf, str) or not pdf or not isinstance(digest, str) or not _SHA.fullmatch(digest):
         return None
     doi = doi_value(item.get("doi") or "")
     expected = doi_value(item.get("expected_doi") or "")

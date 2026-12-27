@@ -51,16 +51,27 @@ class LayersMixin:
             self.page.wait_for_timeout(600)
         return left
 
-    def click_or_handover(self, item_id, control, what):
-        """Click an adopt/reject control. If something covers it, clear informational layers and try ONE more time.
-        Playwright never dispatches a click that fails its actionability checks, so a failed click sent nothing.
-        Still blocked -> hand over to the human (gate stays locked, nothing retried later)."""
-        for attempt in range(2):
+    def click_or_handover(self, item_id, control, what, *, decision=None, original=None):
+        """Clear harmless layers first. A timeout after dispatch is never proof of a missed click."""
+        left = self.clear_blocking_layers()
+        message = f"{what}按钮被弹窗遮挡，未提交。请本人在科研通核实处理。"
+        if not left:
+            key = "adopt_action" if what == "采纳" else "reject_action"
+            attempt = dict(decision or {}, status="attempted", time=now())
+            with self.store.lock:
+                current = self.assert_site_action(item_id)
+                if current.get(key):
+                    raise ValueError("应助已经处理或结果待核实")
+                if original:
+                    self.recheck_decision(current, original, what)
+                self.store.update(item_id, **{key: attempt})
             try:
+                self.assert_site_action(item_id)
                 control.click(timeout=8000)
                 return
             except Exception:
-                left = self.clear_blocking_layers()
+                self.store.update(item_id, **{key: dict(attempt, status="uncertain")})
+                message = f"{what}结果未确认，不自动重复点击。请本人核对科研通记录。"
         shot = ""
         try:
             folder = self.store.root / "screenshots"
@@ -69,7 +80,6 @@ class LayersMixin:
             self.page.screenshot(path=str(self.store.root / shot), mask=[self.page.locator("input")])
         except Exception:
             pass
-        message = f"{what}科研通弹窗遮挡了按钮，软件未能点击（未提交）。请在浏览器中手动{what}。完成后点击“已在科研通处理”。"
         self.store.update(item_id, status="attention", note=message, handover=dict(kind=what, time=now(), screenshot=shot, layers=left))
         self.store.event(message, kind="needs_action", item_id=item_id, action="open_site")
         self.notify_user("needs_action", f"blocked:{item_id}", "需处理", message)

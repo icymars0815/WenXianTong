@@ -17,6 +17,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 from ablesci.flow.core import doi_value, now
+from ablesci.flow.settings import zotero_settings as settings, validate_zotero as validate
 
 ZOTERO = "http://127.0.0.1:23119"
 TAG = "KYTDL"
@@ -49,32 +50,6 @@ def _call(path, body=None, timeout=6, raw=None, headers=None):
             return exc.code, dict(exc.headers or {}), exc.read(2000) if exc.fp else b""
     except (URLError, OSError, TimeoutError) as exc:
         raise ZoteroUnavailable("Zotero 未运行") from exc
-
-
-def settings(prefs):
-    prefs = prefs or {}
-    on = prefs.get("zotero_enabled") is True
-    collection = prefs.get("zotero_collection")
-    return dict(enabled=on, check=on and prefs.get("zotero_check", True) is not False,
-                save=on and prefs.get("zotero_save", True) is not False, prompted=bool(prefs.get("zotero_prompted")),
-                collection=collection.strip() if isinstance(collection, str) else "")
-
-
-def validate(body):
-    """Validated preference changes for the optional Zotero integration (any answer also counts as "asked once")."""
-    if not isinstance(body, dict) or not body or set(body) - {"enabled", "check", "save", "prompted", "collection"}:
-        raise ValueError("Zotero 设置参数无效")
-    if any(not isinstance(body[k], bool) for k in body if k != "collection"):
-        raise ValueError("Zotero 设置参数无效")
-    if "collection" in body and (not isinstance(body["collection"], str) or len(body["collection"]) > 200):
-        raise ValueError("Zotero 分类名称无效")
-    changes = dict(zotero_prompted=True)
-    for key in ("enabled", "check", "save"):
-        if key in body:
-            changes["zotero_" + key] = body[key]
-    if "collection" in body:
-        changes["zotero_collection"] = " ".join(body["collection"].split())
-    return changes
 
 
 _status_cache = {}

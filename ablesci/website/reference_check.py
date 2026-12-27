@@ -41,7 +41,7 @@ def crossref(doi, get=None):
     issued = ((m.get("issued") or {}).get("date-parts") or [[None]])[0]
     return dict(source="Crossref", doi=doi, title=html.unescape(re.sub(r"<[^>]*>", "", (m.get("title") or [""])[0] or "")).strip(), kind=m.get("type") or "",
                 container=((m.get("container-title") or [""])[0] or "").strip(), publisher=m.get("publisher") or "",
-                year=issued[0] if issued else None,
+                year=issued[0] if issued else None, retraction=metadata.crossref_retraction(m),
                 authors=[" ".join(filter(None, [a.get("given", ""), a.get("family", "")])) or a.get("name", "") for a in m.get("author") or []][:300],
                 editors=[" ".join(filter(None, [a.get("given", ""), a.get("family", "")])) or a.get("name", "") for a in m.get("editor") or []][:300])
 
@@ -52,8 +52,8 @@ def pubmed(doi, get=None):
         if get is not None:
             from urllib.parse import urlencode
             return get("%s/%s?%s" % (EUTILS, endpoint, urlencode(dict(params, retmode="json"))))
-        from ablesci.papers.literature_search import _pubmed_get
-        return _pubmed_get(endpoint, params)
+        from ablesci.papers.pubmed import pubmed_get
+        return pubmed_get(endpoint, params)
     found = request("esearch.fcgi", dict(db="pubmed", term=doi + "[AID]"))
     if found.get("error") or found.get("ERROR") or (found.get("esearchresult") or {}).get("ERROR"):
         raise ValueError("PubMed query failed")
@@ -71,7 +71,8 @@ def pubmed(doi, get=None):
     return dict(source="PubMed", doi=doi, title=html.unescape(re.sub(r"<[^>]*>", "", str(summary.get("title") or ""))).strip().rstrip("."), kind="journal-article",
                 container=summary.get("fulljournalname") or summary.get("source") or "", publisher="",
                 year=(str(summary.get("pubdate") or "")[:4] or None), authors=[a.get("name", "") for a in summary.get("authors") or []][:300],
-                pmid=ids[0])
+                pmid=ids[0], retraction=dict(source="PubMed", updates=[], retracted=True if
+                    any(str(t).casefold() == "retracted publication" for t in summary.get("pubtype") or []) else None))
 
 
 def author_matches(cited, registered):
@@ -115,6 +116,8 @@ def verify(doi, expected_title, get=None, *, authors=(), allow_doi_only=False):
         except Exception as exc:   # offline / API down: counts as "could not check", never as a pass
             errors.append("%s 查询失败（%s）" % (name, type(exc).__name__))
             transient.append(lookups.transient_error(exc))
+            if isinstance(exc, HTTPError):
+                exc.close()
             out["checks"].append(dict(source=name, state="unavailable"))
             continue
         if record is None:
@@ -141,7 +144,11 @@ def verify(doi, expected_title, get=None, *, authors=(), allow_doi_only=False):
     if conflicts:
         out.update(state="mismatch")
     elif records:
-        out.update(verified=True, state="verified", sources=[r["source"] for r in records], record=records[0])   # Crossref first: it knows the type
+        record = dict(records[0])  # Prefer Crossref for the type, retain safety notices from either source.
+        warnings = [dict(r["retraction"], source=r["source"]) for r in records if r.get("retraction")]
+        if warnings:
+            record["retraction"] = metadata.merge_retraction(warnings)
+        out.update(verified=True, state="verified", sources=[r["source"] for r in records], record=record)
     elif not errors:
         out.update(state="not_found")
     elif all(transient):

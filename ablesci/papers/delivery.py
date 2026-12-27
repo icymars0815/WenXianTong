@@ -71,10 +71,10 @@ def _write(root, name, files, content=None, *, source=None, sha=None):
 
 
 LABELS = {"done": "已取得", "local_miss": "本地未命中", "free_miss": "未找到免费全文", "screening": "正在筛查",
-          "requesting": "等待发布", "waiting_answer": "等待应助", "downloading": "正在下载", "needs_human": "需本人验证",
-          "needs_points": "待确认悬赏", "needs_check": "待核对文件", "reference_mismatch": "题名与 DOI 冲突",
+          "requesting": "等待发布", "waiting_answer": "等待应助", "downloading": "正在下载", "adopting": "正在核对并保存", "needs_human": "需本人验证",
+          "needs_points": "待确认悬赏", "needs_check": "待核对文件", "reference_mismatch": "引用与书目不符",
           "needs_reference": "待补充引用", "task_budget": "任务额度受限", "download_failed": "下载中断",
-          "file_unavailable": "文件不可用", "attention": "需处理"}
+          "file_unavailable": "文件不可用", "attention": "需处理", "paused": "已暂停"}
 
 
 COLUMNS = [
@@ -84,7 +84,7 @@ COLUMNS = [
     ("verification", "身份核对", 19), ("quality", "文件检查", 22), ("pages", "页数", 9),
     ("retraction", "撤稿提示", 14), ("pdf", "交付文件", 56), ("sha256", "SHA-256", 68),
     ("origin", "导入结果", 18), ("duplicate_of", "重复自序号", 13), ("id", "条目编号", 18),
-    ("spent", "已消费", 10), ("pending", "待核实积分", 13), ("original", "原始引用", 60)
+    ("spent", "已消费", 10), ("pending", "待核实积分", 13), ("original", "原始引用", 60), ("source_line", "原始行号", 10)
 ]
 
 

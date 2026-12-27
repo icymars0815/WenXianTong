@@ -1,6 +1,4 @@
-"""Rule-based rejection decisions. Missing metadata/OCR is not a wrong paper.
-Official rules (docs/ABLESCI_RULES_FINDINGS.md): only four reasons are allowed, a category plus a concrete explanation is
-mandatory, and the automatic path is limited to “the file is a different paper”, judged from the person's OWN DOI."""
+"""Flag possible wrong files. Only the person may decide to reject an answer."""
 from ablesci.flow.core import doi_value, site_url
 
 REJECTION_RULES_VERSION = "2026-10-19-v1"
@@ -75,13 +73,10 @@ def rejection_decision(item, preferences):
                     and site_url(item.get("assist_url", ""), "/assist/detail")
                     and item.get("download_file_url") and v.get("sha256")
                     and not any(s in item.get("website_status", "") for s in ("完结", "关闭", "已采纳")))
-    mode = preferences.get("rejection_mode", "manual")
-    auto = (mode == "auto" and preferences.get("rejection_rules_version") == REJECTION_RULES_VERSION
-            and definite and eligible and not item.get("reject_action"))
     if definite:
         reason = CATEGORY_LABELS["file_mismatch"] + "：文件首页 DOI（" + "、".join(primary[:3]) + "）与求助 DOI（" + target + "）不一致，标题也不符"
     else:
         reason = "信息异常或未核实，请人工判断。作者或摘要缺失、OCR 失败时不会自动驳回"
-    return dict(mode=mode, anomaly=anomaly, definite_mismatch=definite, eligible=eligible,
-                action="auto_reject" if auto else "ask_user" if anomaly else "none",
+    return dict(mode="manual", anomaly=anomaly, definite_mismatch=definite, eligible=eligible,
+                action="ask_user" if anomaly else "none",
                 category="file_mismatch" if definite else "", reason=reason)

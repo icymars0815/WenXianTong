@@ -76,6 +76,8 @@ class BrowserAgent(AccountMixin, DownloadMixin, DecisionMixin, LayersMixin, Publ
 
     def assert_mcp_authority(self):
         """Recheck queued/in-flight MCP work at the point of a site action."""
+        if getattr(self, "stop", None) and self.stop.is_set():
+            raise PreconditionError("已停止，未继续操作")
         scope = getattr(self, "_mcp_scope", None)
         if not scope:
             return
@@ -90,6 +92,20 @@ class BrowserAgent(AccountMixin, DownloadMixin, DecisionMixin, LayersMixin, Publ
             if (item.get("account_id", "default") != active or item.get("request_confirmed") is not True
                     or item.get("request_mcp_auto_publish") is not True):
                 raise PreconditionError("该文献的 MCP 后台续办已暂停，请主动恢复后继续")
+
+    def assert_site_action(self, item_id, account_id=None):
+        self.assert_mcp_authority()
+        active = self.accounts.active_id
+        item = self.store.get(item_id) or {}
+        scope = getattr(self, "_mcp_scope", None) or {}
+        if scope.get("item_id") and item_id != scope["item_id"]:
+            raise PreconditionError("操作目标不在当前授权内，未继续操作")
+        if (account_id is not None and account_id != active) or not item or item.get("account_id", "default") != active:
+            raise PreconditionError("账户或目标文献已改变，未继续操作")
+        blocked = self.store.action_block(active)
+        if blocked:
+            raise PreconditionError(blocked)
+        return item
 
     @contextlib.contextmanager
     def throttled(self):
@@ -126,6 +142,8 @@ class BrowserAgent(AccountMixin, DownloadMixin, DecisionMixin, LayersMixin, Publ
             try:
                 if action != "close":
                     self.assert_mcp_authority()
+                if action in ("publish", "adopt", "reject", "download"):
+                    self.assert_site_action(item_id)
                 if action == "close":
                     self._closed = True
                     if getattr(self, "worker", None):

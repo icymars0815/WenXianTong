@@ -7,10 +7,18 @@ def split_authors(value):
     return [a.strip().strip(";, ") for a in re.split(r"\s+and\s+|[;；]|\s*&\s*", value, flags=re.I) if a.strip()][:300]
 
 
+def input_dois(text):
+    text = re.sub(r"[,;](?=10\.\d{4,9}/)", " ", text or "")
+    return list(dict.fromkeys(doi_value(m.group()) for m in DOI_RE.finditer(text)))
+
+
 def make_record(title="", authors=None, doi="", source="text", year=None):
     title = re.sub(r"\s+", " ", title).strip(" \t\n.{}\"")
     record = dict(title=title[:2000], authors=authors or [], doi=doi_value(doi), format=source,
                   needs_review=not (title and doi), parser="local_rules")
+    candidates = input_dois(doi)
+    if len(candidates) > 1:
+        record.update(doi="", needs_review=True, ambiguous_dois=candidates)
     parsed_year = re.search(r"\b[12]\d{3}\b", str(year or ""))
     if parsed_year:
         record["year"] = int(parsed_year.group())
@@ -148,11 +156,21 @@ def parse_references(text, *, preserve_rows=False):
                for s in lines) and all(doi_value(s) or not parse_block(s)["title"] for s in lines):
             blocks = lines
     records, seen = [], set()
+    original, offset = text.replace("\r\n", "\n"), 0
     for block in blocks:
         if not block.strip():
             continue
         record = parse_block(block)
+        candidates = input_dois(block)
+        if len(candidates) > 1 and record["format"] not in ("RIS/NBIB", "BibTeX"):
+            if not preserve_rows:
+                raise ValueError("同一条引用含多个 DOI，请每篇单独一行")
+            record.update(doi="", needs_review=True, ambiguous_dois=candidates)
         if preserve_rows:
+            idx = original.find(block.strip().splitlines()[0], offset)
+            if idx >= 0:
+                record["source_line"] = original.count("\n", 0, idx) + 1
+                offset = idx + len(block.strip())
             record["raw"] = block.strip()[:2000]
             if record["format"] == "BibTeX":
                 record["journal"] = bib_fields(block).get("journal", "")[:500]

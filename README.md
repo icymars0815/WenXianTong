@@ -2,11 +2,21 @@
 
 给文献通一个 DOI 或一份参考文献清单，它会先找本机已核验的 PDF，再查开放获取（OA）全文。仍有缺件时，按你的授权向科研通求助。你可以在命令行运行 `kytdl`，也可以让 Codex 跟进到交付。
 
-[让 Codex 帮你下载](#让-codex-帮你下载) · [命令行下载](#命令行下载) · [积分与求助](#积分与求助) · [AI 操作指南](AI_GUIDE.md) · [更新记录](CHANGELOG.md)
+[命令行下载](#命令行下载) · [积分与求助](#积分与求助) · [AI 操作指南](AI_GUIDE.md) · [更新记录](CHANGELOG.md)
+
+| 日常命令 | 用途 |
+| --- | --- |
+| `kytdl get 清单.txt --no-wait` | 交一份清单，取回任务号 |
+| `kytdl task status 任务编号` | 看已取得的 PDF、待处理项和积分 |
+| `kytdl confirm 批次号` | 只预览可求助的条目和悬赏 |
+| `kytdl inbox` | 看新结果和需要处理的事项 |
+| `kytdl status` | 看登录、授权、当日支出和暂停原因 |
+
+`kytdl --help` 显示常用命令。`kytdl --help-all` 列出全部命令，包括旧批次的跟踪方式、登录、维护和扩展。
 
 ## 安装与更新
 
-Windows 10/11 需要 Python 3.10 或更高版本，以及 Edge 或 Chrome。打开命令提示符（CMD），运行下面的命令。没有 Git 也可以[下载主分支 ZIP](https://github.com/icymars0815/WenXianTong/archive/refs/heads/main.zip)，解压后进入项目目录，从 `install.cmd` 开始。
+Windows 10/11 需要 Python 3.12 或更高版本，以及 Edge 或 Chrome。打开命令提示符（CMD），运行下面的命令。没有 Git 也可以[下载主分支 ZIP](https://github.com/icymars0815/WenXianTong/archive/refs/heads/main.zip)，解压后进入项目目录，从 `install.cmd` 开始。
 
 ```bat
 git clone https://github.com/icymars0815/WenXianTong.git
@@ -17,28 +27,7 @@ kytdl start
 
 `install.cmd` 会安装基础依赖并自检。本文命令都在项目目录执行。使用 PowerShell 时，将 `install.cmd` 和 `kytdl` 分别写成 `.\install.cmd` 和 `.\kytdl.cmd`。
 
-已有安装请等当前任务结束，执行 `kytdl stop`。使用 Git 的用户可在 `main` 分支运行 `git pull --ff-only`。更新代码后，重新执行 `install.cmd` 和 `kytdl start`。保留原来的 `data/` 目录。
-
-## 让 Codex 帮你下载
-
-在项目目录安装一次[文献通技能](ablesci/cli/skills/wenxiantong/SKILL.md)，再检查状态。
-
-```bat
-kytdl addons install codex
-kytdl addons list codex --json
-```
-
-看到 `addons.codex.status` 为 `installed` 后，新开一个 Codex 会话即可用日常语言提要求。也可以用 `$wenxiantong` 明确指定技能。
-
-> $wenxiantong 帮我下载这份清单里的论文。只查免费全文，把已拿到的 PDF 路径和缺件列给我。
-
-> 帮我下载这份清单，先找免费全文。缺的按已有授权求助，这批最多 50 分，每篇最多 10 分，不用付费高速下载。
-
-> 继续上次的文献任务，告诉我还缺哪些、实际扣了多少分。
-
-**安装技能不会开启积分权限。** 技能调用本机的 `kytdl.cmd`，普通下载无需安装 OCR 或 ASReview。其他能运行命令的 AI 助手可直接使用 [AI 操作指南](AI_GUIDE.md#日常下载)。
-
-技能安装时会记下项目的绝对路径。如果移动了项目或更新了技能模板，运行 `kytdl addons list codex --json` 复查。若显示 `different`，安装器会保留现有文件。按[技能更新说明](AI_GUIDE.md#安装和更新文献通技能)检查路径和自定义内容。
+已有安装请等当前任务结束，执行 `kytdl stop`。使用 Git 的用户可在 `main` 分支运行 `git pull --ff-only`。更新代码后，重新执行 `install.cmd` 和 `kytdl start`。保留原来的 `data/` 目录。新 CLI 检测到不支持预览保护的旧后台会返回 `service_update_required`。等在途操作结束后再重启后台，切勿通过删除队列或登录资料解决版本差异。
 
 ## 命令行下载
 
@@ -49,7 +38,7 @@ kytdl get "一篇论文的 DOI" --mode free
 kytdl get 清单.txt --brief --no-wait --json
 ```
 
-第一条只找本地和免费全文。第二条按默认顺序创建一个可续查的任务，立即返回 `task_id`、论文状态和 `next_actions`。已完成的 PDF 可直接按路径取用，整批命中本地库时无需科研通登录、积分或 Zotero。
+第一条只查本地和免费全文。第二条按已有授权处理互助并立即返回。两条命令都会创建可续查的任务，整批命中本地库也有 `task_id`。`--brief` 只精简输出。`--json` 供脚本和 AI 使用。
 
 | 你希望查到哪一步 | 给 `kytdl get` 添加的参数 |
 | --- | --- |
@@ -67,19 +56,26 @@ kytdl inbox
 
 `watch` 超时后后台会继续处理。免费全文查询和发布前书目核验遇到临时网络故障时，后台会先等 1 分钟重试，再失败则等 2 分钟做第二次重试。用 `task status` 查看 `retry.next_at`，无需重复提交清单或确认积分。
 
-沿用 `kytdl get 清单.txt --no-wait --json` 时，只有新排队的论文有 `batch_id`，用 `kytdl watch 批次号 --json` 跟进。需要保留整份清单和交付目录时，加上 `--brief` 或用下方的 `task create`。
+`task_id` 覆盖原清单的每一行，`batch_id` 只覆盖这次新排队的条目。复用在途求助时，`owner_task` 指向原任务。新任务的免费模式和预算不会改变其他任务的授权。旧版的 `import` 和 `oa --download` 固定只查免费来源，`oa` 不加 `--download` 时只查线索。
 
 ## 积分与求助
 
-1. 需要科研通时，运行 `kytdl login`，本人在浏览器中完成登录和验证码。
-2. 运行 `kytdl ai on` 阅读接管规则。决定授权后再运行 `kytdl ai on --confirmed`。默认每篇最多自动确认 10 分，每日上限 200 分，保留 50 分。希望逐篇决定可设置 `--auto-max 0`。
-3. 可给 `get` 或 `task create` 加 `--budget 50 --max-reward 10 --no-paid-download`，将本任务总额限制为 50 分、单篇悬赏限制为 10 分，并禁用付费高速下载。**这些参数只限制支出，不授予消费权限。** 复用其他任务的条目时沿用原任务的授权和预算。
+1. 需要科研通时，运行 `kytdl login`。本人完成登录和验证码后运行 `kytdl sync`。软件不读取已保存的旧密码来代填。
+2. 用 `kytdl ai on --auto-max 0` 查看逐篇确认规则。只有本人同意后，才用相同参数加 `--confirmed`。首次不指定参数时，程序提议每篇最多自动确认 10 分，每日上限 200 分，保留 50 分。已有设置以 `kytdl ai status` 为准。
+3. 用 `kytdl confirm 批次号` 预览推荐条目。也可以加 `--ids 文献编号` 指定范围。核对每篇、合计和预算后，本人同意才用相同参数加 `--preview-id 预览编号 --confirmed`。预览有效期为 5 分钟，只能用一次。单篇改价用 `kytdl confirm 文献编号 --reward 新金额` 重新预览。
+4. `get` 可加 `--budget 50 --max-reward 10 --no-paid-download`。任务总额最多 50 分，单篇悬赏最多 10 分，禁用付费高速，保留普通下载。**这些参数只限制支出，不授予消费权限。**
 
-发布前会通过 Crossref 或 PubMed 核对原始 DOI、标题和已提供的作者。查询故障导致免费来源或书目无法核实，会暂停自动求助。网站要求加价超出授权或达到额度时，先查看 `kytdl status` 或收件箱再决定。下载后会核对 PDF 身份，驳回应助文件由你决定。详见 [AI 操作指南](AI_GUIDE.md)。
+`kytdl ai off` 暂停网站操作。重新开启时，原先未发布的暂停项仍须本人核对。待核实的金额继续占用额度。网站加价超出已同意金额时会暂停，驳回应助由本人决定。
+
+收到应助后优先取件。软件核对书目、PDF 身份和文件摘要。网站已完结、下载到文件、文件可交付分别判断。只按任务中 `done` 且有 `path` 的条目交付。撤稿提示、错件、书目冲突、查询故障和缺失文件会列出待办或原因。
+
+### 恢复提示
+
+若 `kytdl status` 报告从备份恢复，网站操作保持暂停。运行 `kytdl sync`，等待完整同步列表和余额，再运行 `kytdl recover` 查看待核实项。本人逐项核对网站记录和积分后才可用 `kytdl recover --confirmed` 解除该账户的恢复暂停。此操作保留未决记录，旧授权仍需重新确认。
 
 ## 按课题交付一份清单
 
-想把一次检索的文献、缺件和积分记录留在同一处，可以创建任务。下面的例子只查本地库和免费来源。
+`task create` 与 `get --no-wait` 使用同一套流程。每个任务最多 200 条，以下示例仅查本地和免费来源。
 
 ```bat
 kytdl task create 清单.csv --name "综述第一批" --mode free --output "D:\文献\综述第一批" --json
@@ -111,40 +107,11 @@ kytdl library backfill --apply
 
 第一条预览历史任务中哪些 PDF 有可用的核对记录。第二条复制符合条件的文件并更新清单，原下载文件保留。重复运行会跳过已归档文件。丢失的副本可以从核对一致的原件恢复。同一 DOI 出现不同文件时，报告会列出冲突，方便你检查。
 
-### 单独使用 Zotero
+## 让 Codex 帮你下载
 
-文献通本地库默认启用，所有 PDF 和清单只存本机。若还希望查询 Zotero 个人库或另存附件，请打开 Zotero，运行 `kytdl zotero status` 查看连接。运行 `kytdl zotero on` 预览设置，同意后执行 `kytdl zotero on --confirmed`。关闭 Zotero 后仍可正常归档和查询文献通本地库。
+可以直接按 [AI 操作指南](AI_GUIDE.md#日常下载) 调用本机命令。也可用 `kytdl addons install codex` 安装项目自带的技能，用 `kytdl addons list codex --json` 检查。显示 `installed` 后，在新会话中说明要下载的清单、是否允许互助和预算。显示 `different` 时会保留已有文件，详见[技能更新说明](AI_GUIDE.md#安装和更新文献通技能)。技能安装不授予积分权限。
 
-## 可选研究功能
-
-可以用 `kytdl search "关键词"` 搜索 OpenAlex，或加 `--source pubmed` 搜索 PubMed。检索结果会标出本地库存。
-
-运行 `kytdl addons list` 查看安装情况。需要扫描件和复杂表格时运行 `kytdl addons install ocr`，需要主动学习排序时运行 `kytdl addons install asreview`。这两个命令会用 Python 3.12 准备独立环境并检查依赖。普通下载不需要安装它们。
-
-### 从检索到原文笔记
-
-已有 PDF 时，可以直接按任务或整个本地库建立全文索引。完成后按关键词查原文，每个命中都带文件摘要、物理页码和回看原图的命令。
-
-```bat
-kytdl research index --library --json
-kytdl research find "fermentation" --limit 5 --json
-kytdl research docs --json
-```
-
-准备新综述时，用 `kytdl research search "检索词" --json` 同时查 OpenAlex 和 PubMed，或用 `kytdl research import 清单.csv --json` 离线导入。筛选清单保留题录来源、筛选理由和修改历史。标记纳入后，`research collect` 可创建只查本地或免费全文的任务。检索、排序和笔记都不会批准积分消费。
-
-默认使用本地全文检索和 PyMuPDF。可选的 ASReview 按已有纳排判断排序，表格提取结果和扫描页仍需回看原图。详见 [筛选、全文和笔记操作](AI_GUIDE.md#研究清单与全文证据) 与 [同类项目评估](docs/RESEARCH_PROJECT_COMPARISON.md)。
-
-### 扫描件、跨页表格与检索更新
-
-本机可选识别环境使用 RapidOCR 和 img2table。第一次部署见[安装与使用](AI_GUIDE.md#扫描件与复杂表格)。以下命令可直接查看本地 PDF，不会把未核验的文件加入知识库。
-
-```bat
-kytdl research ocr --file "扫描件.pdf" --save --json
-kytdl research tables --file "扫描件.pdf" --pages 3-4 --header-rows 2 --join --save --json
-```
-
-已核验的文献可用 `kytdl research index --library --ocr --json` 补识别，检索结果中的 `origin=rapidocr` 需要对照原图。对已有筛选清单，用 `kytdl research chase <review_id>` 追踪已纳入论文的参考文献及后续引用，用 `kytdl research update <review_id>` 追加检索结果。原有判断保留，新记录先进入待定。详见[引文追踪与增量检索](AI_GUIDE.md#引文追踪与增量检索)。
+[可选工具](docs/OPTIONAL_TOOLS.md) 单独说明检索、筛选、Zotero、OCR 和表格提取。日常互助只需要基础安装。
 
 ## 数据、许可与开发
 

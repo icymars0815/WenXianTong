@@ -292,8 +292,9 @@ class CliTests(unittest.TestCase):
         code, data = self.run_cli(client, "ai", "on", "--auto-max", "10", "--confirmed")
         self.assertEqual(0, code)
         self.assertTrue(data["ai_takeover"])
-        self.assertEqual(dict(enabled=True, confirmed=True, raise_max=50, reserve=50, daily_cap=200, auto_confirm_max=10), client.posts[-2][1]["smart_mode"])
-        self.assertEqual({"disclaimer_ack": True}, client.posts[-1][1])
+        self.assertEqual(dict(enabled=True, confirmed=True, raise_max=50, reserve=50, daily_cap=200, auto_confirm_max=10), client.posts[-1][1]["smart_mode"])
+        self.assertEqual(1, len(client.posts))
+        self.assertTrue(client.posts[0][1]["disclaimer_ack"])
         code, data = self.run_cli(client, "ai", "off")
         self.assertEqual((0, False), (code, data["ai_takeover"]))
 
@@ -379,7 +380,12 @@ class ScanTests(unittest.TestCase):
         item = self.deciding("d", request_confirmed=True, request_mcp_auto_publish=True)
         self.monitor.scan([item])
         self.assertNotIn("download_ok", self.kinds())
-        done = dict(item, website_status="已完结", status="adopted", adopt_action=dict(status="confirmed", auto=True))
+        from tests.test_markdown_software_audit import pdf, FRONT, DOI
+        path = self.store.root / "verified.pdf"
+        pdf(path, text=FRONT, pages=4)
+        evidence = dict(item["verification"], primary_dois=[DOI], sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        done = dict(item, website_status="已完结", status="adopted", adopt_action=dict(status="confirmed", auto=True),
+                    pdf=path.name, doi=DOI, verification=evidence)
         self.monitor.scan([done])
         self.assertIn("已自动采纳", self.notifier.notify.call_args.args[3])
 
@@ -422,8 +428,8 @@ class CliFlowTests(unittest.TestCase):
 
         client = Client()
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(1, kytdl.main(["confirm", "b1", "--json"], client))
-        self.assertIn("20 积分", json.loads(out.getvalue())["error"])
+            self.assertEqual(0, kytdl.main(["confirm", "b1", "--json"], client))
+        self.assertIn("20 积分", json.loads(out.getvalue())["message"])
         self.assertEqual(["/api/mcp/confirm-preview"], client.posts)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(0, kytdl.main(["confirm", "b1", "--confirmed", "--json"], client))
@@ -479,7 +485,7 @@ class CliExtraTests(unittest.TestCase):
             self.assertEqual(0, kytdl.main(["login", "--json"], client))
             self.assertEqual(0, kytdl.main(["sync", "--json"], client))
         self.assertEqual([("/api/mcp/render", {"id": "a", "pages": [1, 2]}),
-                          ("/api/browser", {"action": "login", "use_saved": True}),
+                          ("/api/browser", {"action": "login"}),
                           ("/api/monitor", {"sync_now": True})], client.posts)
 
 
@@ -642,7 +648,7 @@ class InboxDedupTests(unittest.TestCase):
     def test_the_same_stop_is_listed_once(self):
         n = Notifier(Store(tempfile.mkdtemp()))
         reason = "该文献要求的最低悬赏为 30 积分，需用户决定"
-        n.to_inbox("min_bounty", "publish", "最低悬赏", reason)
+        n.to_inbox("min_bounty", "publish:abc:min_reward_raised", "最低悬赏", reason)
         n.to_inbox("needs_action", "abc", "需处理", "《X》需处理：" + reason)
         rows = n.inbox()
         self.assertEqual(1, len(rows))
@@ -652,10 +658,10 @@ class InboxDedupTests(unittest.TestCase):
 
 
 class AcquisitionLabelTests(unittest.TestCase):
-    def test_an_accepted_partial_match_file_is_reported_as_obtained(self):
+    def test_accepting_a_partial_match_alone_does_not_prove_delivery(self):
         from ablesci.flow.pipeline import acquisition_state
         kept = dict(id="o", source="import", status="checked", done_via="oa", pdf="oa/o.pdf", verification=dict(status="review"))
-        self.assertEqual("file_available", acquisition_state(kept)["code"])
+        self.assertEqual("file_needs_review", acquisition_state(kept)["code"])
         waiting = dict(kept, status="oa_review", done_via=None)
         self.assertEqual("file_needs_review", acquisition_state(waiting)["code"])
 

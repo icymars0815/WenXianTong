@@ -53,7 +53,7 @@ class ResearchTests(unittest.TestCase):
         self.addCleanup(stop, self.srv)
         self.srv.monitor.close()
         self.srv.pipeline.close()
-        self.srv.pipeline.thread.join(2)
+        self.assertFalse(self.srv.pipeline.thread.is_alive())
         self.store = self.srv.store
         self.client = Client(f"http://127.0.0.1:{self.srv.server_port}", self.store.root / ".token")
 
@@ -98,9 +98,10 @@ class ResearchTests(unittest.TestCase):
         <PubmedArticle><MedlineCitation><PMID>111</PMID><Article><Abstract>
         <AbstractText Label="Aim">Study <i>fictional</i> recovery.</AbstractText></Abstract></Article>
         </MedlineCitation></PubmedArticle></PubmedArticleSet>"""
-        with patch("ablesci.papers.literature_search.get_json", side_effect=[works, ids, summary]), \
-             patch("ablesci.papers.literature_search.metadata_bytes", return_value=xml), \
-             patch("ablesci.papers.literature_search.time.sleep"):
+        with patch("ablesci.papers.literature_search.get_json", return_value=works), \
+             patch("ablesci.papers.pubmed.get_json", side_effect=[ids, summary]), \
+             patch("ablesci.papers.pubmed.metadata_bytes", return_value=xml), \
+             patch("ablesci.papers.pubmed.time.sleep"):
             result = self.cli("search", "fiction", "--include", "recovery")
         self.assertEqual((4, 3), (result["search"]["raw_count"], result["search"]["unique_count"]))
         rows = {r["number"]: r for r in result["records"]}

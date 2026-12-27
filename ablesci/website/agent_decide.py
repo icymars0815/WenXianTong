@@ -8,10 +8,9 @@ from ablesci.website.agent_common import BASE, _count, PreconditionError
 
 
 class DecisionMixin:
-    def reject_auto(self, item_id):
-        self.reject(item_id, automatic=True)
-
     def reject(self, item_id, automatic=False):
+        if automatic:
+            raise PreconditionError("驳回必须由用户本人决定")
         item = self.store.get(item_id)
         if not item:
             raise PreconditionError("未找到应助")
@@ -19,12 +18,8 @@ class DecisionMixin:
         decision = rejection_decision(item, self.store.snapshot().get("preferences", {}))
         if not decision["eligible"] or item.get("reject_action"):
             raise PreconditionError("该条不满足驳回条件，或已提交过驳回。请在科研通查看，不自动重试")
-        if automatic and decision["action"] != "auto_reject":
-            raise PreconditionError("当前规则不允许自动驳回")
-        if automatic and decision.get("category") != "file_mismatch":
-            raise PreconditionError("自动驳回仅限“文件不一致”（首页 DOI 明确为另一篇文献）")
-        category = "file_mismatch" if automatic else item.get("manual_reject_category", "")
-        reason = decision["reason"] if automatic else item.get("manual_reject_reason", "")
+        category = item.get("manual_reject_category", "")
+        reason = item.get("manual_reject_reason", "")
         if category not in CATEGORY_KEYS:
             raise PreconditionError("请先选择科研通规定的 4 类驳回理由之一")
         if not reason:
@@ -51,9 +46,8 @@ class DecisionMixin:
             raise ValueError("已停止，未驳回")
         self.assert_mcp_authority()
         # From here on, a timeout means unknown outcome; never click again automatically.
-        self.clear_blocking_layers()
-        self.click_or_handover(item_id, controls, "驳回")
-        self.store.update(item_id, reject_action=dict(status="attempted", automatic=automatic, time=now(), reason=reason, category=category))
+        self.click_or_handover(item_id, controls, "驳回", original=item,
+                               decision=dict(automatic=False, reason=reason, category=category))
         self.page.wait_for_timeout(800)
         dialog = self.page.locator('dialog[open], [role="dialog"]:visible, .layui-layer:visible')
         if dialog.count() == 1:
@@ -67,9 +61,8 @@ class DecisionMixin:
                 submit = dialog.get_by_role("button", name=re.compile(r"^(?:确定|确认|确认驳回|确认拒绝|提交)$")).or_(dialog.get_by_role("link", name=re.compile(r"^(?:确定|确认|确认驳回|确认拒绝|提交)$")))
             if submit.count() != 1 or self.stop.is_set():
                 raise ValueError("未确认驳回提交按钮，或已停止，请手动查看")
-            if automatic and rejection_decision(self.store.get(item_id), self.store.snapshot().get("preferences", {}))["mode"] != "auto":
-                raise ValueError("自动驳回已关闭，未提交")
-            self.assert_mcp_authority()
+            current = self.assert_site_action(item_id, item.get("account_id", "default"))
+            self.recheck_decision(current, item, "驳回")
             submit.click()
         # Confirmation must belong to this exact file entry, never the live site feed.
         try:
@@ -101,7 +94,21 @@ class DecisionMixin:
             self.store.update(item["id"], auto_adopt_hours=int(hours.group(1)))
         return card
 
-    def confirm_dialog(self, pattern, max_dialogs=2, log=None):
+    def recheck_decision(self, current, original, what):
+        keys = ("pdf", "verification", "download_file_url", "assist_url", "website_status", "doi", "title",
+                "manual_reject_category", "manual_reject_reason", "ai_verification")
+        if any(current.get(k) != original.get(k) for k in keys):
+            raise ValueError(f"应助记录已改变，未继续{what}")
+        path = (self.store.root / current["pdf"]).resolve()
+        expected = (current.get("verification") or {}).get("sha256")
+        if not path.is_relative_to(self.store.root.resolve()) or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise ValueError(f"PDF 已变化，未继续{what}")
+        if what == "采纳" and (getattr(self, "_mcp_scope", None) or {}).get("auto"):
+            from ablesci.flow.core import item_retracted, retracted_dois
+            if item_retracted(current) or current.get("doi") in retracted_dois(self.store.snapshot()):
+                raise ValueError("有撤稿提示，已停止自动采纳")
+
+    def confirm_dialog(self, pattern, item, max_dialogs=2, log=None):
         """Confirmation layer(s) after a click (adopt may show two in a row). layui buttons are <a> without href,
         so match by text inside .layui-layer-btn; press only one unambiguous non-cancel button per layer."""
         handled = 0
@@ -121,6 +128,8 @@ class DecisionMixin:
             ok = layer.locator(".layui-layer-btn a").filter(has_text=pattern)
             if ok.count() != 1 or self.stop.is_set():
                 raise ValueError("未能唯一确认科研通的确认按钮，或已停止。请查看求助详情，不自动重试")
+            current = self.assert_site_action(item["id"], item.get("account_id", "default"))
+            self.recheck_decision(current, item, "采纳")
             ok.first.click()
             handled += 1
             self.page.wait_for_timeout(800)
@@ -146,15 +155,10 @@ class DecisionMixin:
             raise ValueError("已停止，未采纳")
         self.assert_mcp_authority()
         # From here on a timeout means unknown outcome; never click again automatically.
-        try:
-            self.click_or_handover(item_id, controls, "采纳")
-        except ValueError:
-            self.store.update(item_id, adopt_action=None)
-            raise
-        self.store.update(item_id, adopt_action=dict(status="attempted", time=now()))
+        self.click_or_handover(item_id, controls, "采纳", original=item)
         try:
             seen = []
-            self.confirm_dialog(re.compile(r"^\s*(?:确定|确认|确认采纳|采纳|提交)\s*$"), log=seen)
+            self.confirm_dialog(re.compile(r"^\s*(?:确定|确认|确认采纳|采纳|提交)\s*$"), item, log=seen)
             card.get_by_text(re.compile(r"已采纳")).first.wait_for(timeout=15000)
         except Exception:
             self.store.update(item_id, adopt_action=dict(status="uncertain", time=now(), dialogs=locals().get("seen", [])))

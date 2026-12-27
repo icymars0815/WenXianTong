@@ -6,7 +6,7 @@ import time
 from ablesci.server.app_common import now_stamp
 from ablesci.flow.pipeline import account_publish_gate, stage_of
 from ablesci.website.rejection_policy import rejection_decision, manual_reason
-from ablesci.flow import intake, settings as app_settings
+from ablesci.flow import deletion, intake, settings as app_settings
 
 
 def route_mcp(c, h, body, path, origin):
@@ -43,7 +43,11 @@ def route_browser(c, h, body, path, origin):
         raise ValueError("演示数据不支持该操作")
     if action in {"prepare", "review", "download", "reject", "publish", "adopt"} and not store.get(body.get("id")):
         raise ValueError("未找到任务")
-    if action == "download" and (store.get(body["id"]) or {}).get("site_file_deleted") and not (store.get(body["id"]) or {}).get("pdf"):
+    if action in ("prepare", "download", "reject", "publish", "adopt", "signin"):
+        problem = store.action_block(accounts.active_id)
+        if problem:
+            raise ValueError(problem)
+    if action == "download" and deletion.expired(store.get(body["id"]) or {}) and not (store.get(body["id"]) or {}).get("pdf"):
         raise ValueError("科研通文件已删除，无法下载")
     if action == "adopt" and (body.get("confirmed") is not True or stage_of(store.get(body["id"])) != "awaiting_decision"):
         raise ValueError("仅支持已下载核对、待处理的本人应助，请确认后采纳")
@@ -61,17 +65,8 @@ def route_browser(c, h, body, path, origin):
             raise ValueError("仅支持本人未完结、已下载核对的应助，请确认后驳回")
         store.update(item["id"], manual_reject_reason=reason, manual_reject_category=category)
     credentials = None
-    if action == "login" and body.get("use_saved"):
-        credentials = accounts.vault().load()
-    if action == "login" and (body.get("email") or body.get("password")):
-        if not body.get("email") or not body.get("password"):
-            raise ValueError("自动登录需同时填写邮箱和密码，或留空后在浏览器中自行登录")
-        if len(body["email"]) > 320 or len(body["password"]) > 1000:
-            raise ValueError("邮箱或密码过长")
-        credentials = {"email": body["email"], "password": body["password"]}
-        if body.get("save_credentials") is True:
-            accounts.vault().save(credentials["email"], credentials["password"])
-            store.event("邮箱和密码已使用 Windows 用户加密保存在本机；未保存明文。")
+    if action == "login" and any(k in body for k in ("email", "password", "save_credentials", "use_saved")):
+        raise ValueError("请在独立登录窗口中自行完成登录和验证码")
     if action == "download":
         if agent.busy or not agent.commands.empty() or agent.download_busy():
             raise ValueError("已有任务运行，请等待完成或停止后再操作")
@@ -138,7 +133,9 @@ def route_item_reset_publish(c, h, body, path, origin):
             raise ValueError("该条目没有“结果不确定”的发布记录")
         if reset:
             app_settings.resolve_spend(data, account_id, app_settings.publish_spend_key(current["id"]), charged=False)
-            return dict(publish_action=None, publish_blocked=False, status="ready", note="已核实科研通上无此求助，已重置，可重新发布")
+            return dict(publish_action=None, publish_blocked=False, status="ready", request_confirmed=False,
+                        request_auto_confirmed=False, request_mcp_auto_publish=False, requires_preview=True,
+                        note="已核实科研通上无此求助，需重新预览确认")
         return dict(publish_action=dict(action, status="uncertain", user_verified=now_stamp()),
                     note="已核实科研通上已发出，将在下次同步时按标题对应")
 

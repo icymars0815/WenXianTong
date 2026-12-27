@@ -43,7 +43,7 @@ class CitationTitleTests(unittest.TestCase):
         from ablesci.flow.pipeline import Pipeline
         with tempfile.TemporaryDirectory() as folder:
             store = Store(folder)
-            pipeline = Pipeline(store, Accounts(store.root), FakeAgent())
+            pipeline = Pipeline(store, Accounts(store.root), FakeAgent(), start=False)
             iid = store.add(CITATION, DOI, account_id="default")
             record = dict(status="available", title=TITLE, authors=["L. A. Carlton"], year=2005, sources=["Crossref"])
             with patch("ablesci.flow.pipeline.fetch_metadata", return_value=record):

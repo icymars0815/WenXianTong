@@ -112,7 +112,7 @@ class ApiTests(unittest.TestCase):
         self.assertNotIn("smart_mode_off", {h["kind"] for h in self.server.mcp_api.do_needs_attention({})["setup"]})
         self.client.post("/api/preferences", {"smart_mode": {"enabled": False}})
         prefs = self.prefs()
-        self.assertEqual((False, None, False), (prefs["smart_mode"], prefs.get("mcp_website_actions"), prefs["monitor_enabled"]))
+        self.assertEqual((False, False, False), (prefs["smart_mode"], prefs.get("mcp_website_actions"), prefs["monitor_enabled"]))
 
     def test_cap_reached_is_reported_to_the_ai(self):
         self.client.post("/api/preferences", {"smart_mode": {"enabled": True, "confirmed": True, "daily_cap": 10}})

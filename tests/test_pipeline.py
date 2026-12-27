@@ -228,10 +228,10 @@ class NextStepTests(unittest.TestCase):
         demo = dict(deciding(), source="demo")
         self.assertEqual("idle", self.plan([demo], prefs=AUTO)["action"])
 
-    def test_auto_reject_takes_precedence(self):
+    def test_legacy_auto_reject_waits_for_person(self):
         bad = deciding(doi_origin="user", verification=dict(status="conflict", primary_dois=["10.9999/other"], title_score=20, sha256="x"))
         prefs = dict(rejection_mode="auto", rejection_rules_version=REJECTION_RULES_VERSION)
-        self.assertEqual("reject_auto", self.plan([bad], prefs=prefs)["action"])
+        self.assertEqual("wait_user", self.plan([bad], prefs=prefs)["action"])
         self.assertEqual("wait_user", self.plan([bad], prefs={})["action"])
 
     def test_download_picks_earliest(self):

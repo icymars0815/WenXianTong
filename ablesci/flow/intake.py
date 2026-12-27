@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pymupdf
 
-from ablesci.flow.core import doi_value, now, is_retracted
+from ablesci.flow.core import doi_value, now, item_retracted, retracted_dois
 from ablesci.flow.pipeline import stage_of
 from ablesci.papers import local_library
 from ablesci.system import applog
@@ -66,22 +66,48 @@ def _reference_conflict(title, doi, known_title):
     return None
 
 
+def archive_conflict(record, archived):
+    conflict = _reference_conflict(record["title"], record["doi"], archived["title"])
+    if conflict or not record["doi"]:
+        return conflict
+    known = archived.get("authors") or []
+    if isinstance(known, str):
+        known = [name.strip() for name in known.split(";") if name.strip()]
+    issues = []
+    if record.get("year") and archived.get("year") and str(record["year"]) != str(archived["year"]):
+        issues.append("年份")
+    if known and any(name and not any(reference_check.author_matches(name, other) for other in known)
+                     for name in record.get("authors", [])):
+        issues.append("作者")
+    if issues:
+        return dict(status="reference_mismatch", doi=record["doi"], title=record["title"],
+                    note="引用的" + "、".join(issues) + "与本地书目不符，请核对原始引用")
+
+
 def local_results(store, records):
     """Find usable archives in a single index scan and check supplied titles."""
     try:
         matches = local_library.match_many(store.root, [dict(doi=r["doi"]) if r["doi"] else r for r in records])
     except (OSError, ValueError) as exc:
         applog.record(store, "library", "lookup", exc)
-        return [None] * len(records)
+        raise ValueError("本地文献库索引不可读，已暂停本次获取。请检查 literature/list.csv") from exc
+    from ablesci.flow import fulfillment
+    with store.lock:
+        warnings = retracted_dois(store.data)
     outcomes = []
     for record, archived in zip(records, matches):
         path = local_library.resolve_pdf(store.root, archived) if archived else None
         outcome = None
         if path and path.is_file():
-            outcome = _reference_conflict(record["title"], record["doi"], archived["title"]) or dict(
+            outcome = archive_conflict(record, archived) or dict(
                 doi=archived["doi"], title=archived["title"], status="done", via="local_library", path=str(path),
                 verification=archived["verification"], archive_source=archived["source"], sha256=archived["sha256"],
                 version=archived["version"])
+            if outcome["status"] == "done":
+                check = fulfillment.evaluate(store, {}, archived, warnings=warnings)
+                if check["status"] != "done":
+                    outcome.pop("path")
+                    outcome.update(status="needs_check", note=check["reason"], retracted=check.get("retracted", False))
         outcomes.append(outcome)
     return outcomes
 
@@ -111,12 +137,16 @@ def completed_pdf_path(store, item):
         return None
 
 
-def queue_record(store, record, account_id, batch_id=None, *, task=None):
+def queue_record(store, record, account_id, batch_id=None, *, task=None, free_only=False):
     """Register/match one item after a local archive miss."""
     title, doi = record["title"], record["doi"]
     with store.lock:
-        unavailable, title_only = [], []
+        unavailable, title_only, free_misses = [], [], []
+        paid_flow = (task and task["mode"] == "auto") or (batch_id is not None and not task and not free_only)
         duplicates = store.import_duplicates(title, doi, account_id)
+        # An obsolete free miss is still history. Prefer its successor and the real budget owner.
+        duplicates.sort(key=lambda i: (not bool(i.get("request_confirmed") or i.get("assist_url") or i.get("pdf")),
+                                       i.get("task_mode") == "free" or not i.get("batch_id")))
         for item in duplicates:
             if not doi:
                 return dict(doi=doi, title=title, status="needs_reference", note="同名任务不足以确认是同一篇文献。")
@@ -127,9 +157,16 @@ def queue_record(store, record, account_id, batch_id=None, *, task=None):
             if completed and not completed_pdf_path(store, item):
                 unavailable.append(item["id"])
                 continue
-            conflict = _reference_conflict(title, doi, item.get("title"))
+            conflict = archive_conflict(record, dict(item, title=item.get("title") or ""))
             if conflict:
                 return conflict
+            check = item.get("oa_check") or {}
+            if (paid_flow and item.get("source") == "import" and stage_of(item) == "queued"
+                    and (item.get("task_mode") == "free" or not item.get("batch_id"))
+                    and not any(item.get(k) for k in ("request_confirmed", "publish_action", "assist_url", "pdf", "publish_blocked"))
+                    and check.get("status") in ("not_oa", "failed", "skipped") and not check.get("retry_at")):
+                free_misses.append(item)
+                continue
             if completed and doi:
                 try:
                     if local_library.archive(store.root, item):
@@ -148,9 +185,16 @@ def queue_record(store, record, account_id, batch_id=None, *, task=None):
             fields["batch_id"] = batch_id
         if task:
             fields.update(task_id=task["id"], task_mode=task["mode"], task_version=task["version"])
+        if free_only:
+            fields.update(task_mode="free", request_mcp_auto_publish=False)
+        if free_misses:
+            fields.update(requires_preview=True, prior_free_ids=[i["id"] for i in free_misses],
+                          oa_check=dict(free_misses[-1]["oa_check"]))
+        if doi and doi in retracted_dois(store.data):
+            fields["retraction_warning"] = True
         if unavailable:
             fields["recovery_of"] = unavailable
-        return dict(id=store.add(title, doi, ignored_import_ids=unavailable + title_only, defer_save=bool(task), **fields), existing=False)
+        return dict(id=store.add(title, doi, ignored_import_ids=unavailable + title_only + [i["id"] for i in free_misses], defer_save=bool(task), **fields), existing=False)
 
 
 def use_local_result(store, item):
@@ -170,7 +214,7 @@ def use_local_result(store, item):
         current = store.get(item["id"])
         if not current or current.get("pdf") or stage_of(current) != "queued" or current.get("doi") != doi:
             return True
-        if outcome["status"] == "reference_mismatch":
+        if outcome["status"] in ("reference_mismatch", "needs_check"):
             store.update(item["id"], status="attention", publish_blocked=True, note=outcome["note"],
                          publish_check=dict(kind="unverified_reference"), oa_check=dict(status="reference_mismatch"))
         else:
@@ -266,10 +310,13 @@ def screening_candidate(item):
 def next_screening(store, oa_first=True, notifier=None):
     """Item id to screen next (marked as screened immediately), or None; a batch with nothing left is finished."""
     finished = []
+    next_id = None
     with store.lock:
         by_id = {item["id"]: item for item in store.data["items"]}
         for batch in store.data.get("batches", []):
-            if batch.get("screening_done_at"):
+            if batch.get("announcement_pending"):
+                finished.append(batch["id"])
+            if batch.get("screening_done_at") or batch.get("initializing"):
                 continue
             if oa_first or batch.get("origin") == "task":
                 waiting = False
@@ -284,16 +331,23 @@ def next_screening(store, oa_first=True, notifier=None):
                         if item["id"] not in batch["screened"]:
                             batch["screened"].append(item["id"])
                             store.save()
-                        return item["id"]
+                        next_id = item["id"]
+                        break
+                if next_id:
+                    break
                 if waiting:
                     continue
-            batch["screening_done_at"] = now()
+            batch.update(screening_done_at=now(), announcement_pending=True)
             finished.append(batch["id"])
         if finished:
             store.save()
     for bid in finished:
         _announce_screened(store, bid, notifier)
-    return None
+        with store.lock:
+            batch = find_batch(store, bid)
+            if batch and batch.pop("announcement_pending", False):
+                store.save()
+    return next_id
 
 
 def _announce_screened(store, batch_id, notifier=None):
@@ -322,11 +376,14 @@ def classify(item, screened_done=True):
     stage = stage_of(item)
     st = (item.get("oa_check") or {}).get("status")
     oa = item.get("oa_check") or {}
-    retracted = is_retracted(item.get("metadata_ref") or {}) is True or ((item.get("verification") or {}).get("retraction") or {}).get("retracted") is True
+    retracted = item_retracted(item)
     row = dict(id=item["id"], title=item.get("title", ""), doi=item.get("doi", ""), code="other", result="", advice="", checked=False, selectable=False,
                version=oa.get("version") or "", retracted=bool(retracted))
 
     def done(code, result, advice, checked=False, selectable=False):
+        if retracted and selectable:
+            advice = "存在撤稿提示，请本人核实后明确选择"
+            checked = False
         row.update(code=code, result=result, advice=advice, checked=checked, selectable=selectable)
         return row
     if stage == "done" and item.get("done_via") == "local_library":
@@ -472,6 +529,16 @@ def public_batches(snapshot, account_id, prefs, points):
     return out
 
 
+def check_library(store, items):
+    """A failed lookup or a new archive hit cannot silently turn into a paid request."""
+    try:
+        matches = local_library.match_many(store.root, [dict(doi=i.get("doi")) for i in items])
+    except (OSError, ValueError) as exc:
+        raise ValueError("本地文献库索引不可读，已暂停付费求助。请检查 literature/list.csv") from exc
+    if any(matches):
+        raise ValueError("本地已找到相同 DOI 的归档，请先核对，已暂停付费求助")
+
+
 def prepare_confirm(store, batch_id, item_ids, rewards, points, account_id):
     """Validate a confirmation without changing anything. Returns [(item, reward)] in request order (item ids default to the pre-checked rows)."""
     rewards = rewards if isinstance(rewards, dict) else {}
@@ -479,6 +546,8 @@ def prepare_confirm(store, batch_id, item_ids, rewards, points, account_id):
         batch = find_batch(store, batch_id)
         if not batch or batch.get("account_id", "default") != account_id:
             raise ValueError("未找到该导入记录")
+        if batch.get("initializing"):
+            raise ValueError("交付目录尚未就绪，请运行 kytdl task export " + batch_id)
         if not batch.get("screening_done_at"):
             raise ValueError("免费全文筛选尚未完成，请稍后再试")
         prefs = store.data.get("preferences", {})
@@ -488,55 +557,74 @@ def prepare_confirm(store, batch_id, item_ids, rewards, points, account_id):
         if not isinstance(item_ids, list) or not item_ids or any(not isinstance(i, str) for i in item_ids):
             raise ValueError("没有可求助的条目")
         chosen = []
+        warnings = retracted_dois(store.data)
         for iid in dict.fromkeys(item_ids):
             item = items.get(iid)
-            if not item:
+            if not item or item.get("account_id", "default") != account_id:
                 raise ValueError("所选条目不在该导入记录中")
             if not classify(item)["selectable"]:
                 raise ValueError("《%s》当前不能求助（无 DOI、已有免费全文或已在求助中）" % (item.get("title") or "?")[:30])
-            chosen.append((dict(item), validate_reward(rewards.get(iid, item.get("request_reward") or default_reward(prefs, points)), points)))
+            if doi_value(item.get("doi") or "") in warnings:
+                item = dict(item, retraction_warning=True)
+            amount = validate_reward(rewards.get(iid, item.get("request_reward") or default_reward(prefs, points)), points)
+            site = (item.get("publish_history") or [{}])[-1]
+            minimum = site.get("needed") or site.get("min_reward")
+            if site.get("kind") == "min_reward_raised" and type(minimum) is int and amount < minimum:
+                raise ValueError(f"已知网站最低悬赏为 {minimum} 积分，请重新预览")
+            chosen.append((dict(item), amount))
+        check_library(store, [i for i, _ in chosen])
         task_budget.validate(store.data, account_id, [(item["id"], r) for item, r in chosen])
         return chosen
 
 
-def confirm(store, batch_id, item_ids, rewards, points, session, account_id):
+def confirm(store, batch_id, item_ids, rewards, points, session, account_id, *, authority=None, background=False, when=None):
     """Mark the chosen items as confirmed for 科研通 requests. Raises ValueError with a user-readable reason."""
     if not session:
         raise ValueError("请先登录科研通再求助")
     if not isinstance(item_ids, list) or not item_ids or any(not isinstance(i, str) for i in item_ids):
         raise ValueError("请至少选择一条")
     rewards = rewards if isinstance(rewards, dict) else {}
-    with store.lock:
+    with store.transaction() as data:
+        blocked = store.action_block(account_id)
+        if blocked:
+            raise ValueError(blocked)
         batch = find_batch(store, batch_id)
-        if not batch or batch.get("account_id", "default") != account_id:
-            raise ValueError("未找到该导入记录")
-        if not batch.get("screening_done_at"):
-            raise ValueError("免费全文筛选尚未完成，请稍后再试")
-        prefs = store.data.get("preferences", {})
-        items = {i["id"]: i for i in store.data["items"] if i["id"] in batch["item_ids"]}
-        chosen = []
-        for iid in dict.fromkeys(item_ids):
-            item = items.get(iid)
-            if not item:
-                raise ValueError("所选条目不在该导入记录中")
-            if not classify(item)["selectable"]:
-                raise ValueError("《%s》当前不能求助（无 DOI、已有免费全文或已在求助中）" % (item.get("title") or "?")[:30])
-            chosen.append((iid, validate_reward(rewards.get(iid, item.get("request_reward") or default_reward(prefs, points)), points)))
-        task_budget.validate(store.data, account_id, chosen)
-        if isinstance(points, int) and not isinstance(points, bool):
-            reserve = pp.raise_settings(prefs)["reserve"]
-            total = sum(r for _, r in chosen)
-            if total > points - reserve:
-                raise ValueError("本次悬赏合计 %d 积分，超出可用额度 %d（现有 %d，保留 %d）。请减少条目或降低悬赏"
-                                 % (total, max(points - reserve, 0), points, reserve))
+        prefs = data.get("preferences", {})
+        if authority is not None:
+            accounts, generation, config = authority
+            if (accounts.active_id != account_id or not app_settings.ai_takeover(prefs, account_id)
+                    or prefs.get("mcp_action_generation", 0) != generation or app_settings.smart(prefs) != config
+                    or not batch or (batch.get("prompted") and not set(item_ids) <= set(batch.get("auto_retry", [])))):
+                raise ValueError("授权已改变，请重新核对")
+        prepared = prepare_confirm(store, batch_id, item_ids, rewards, points, account_id)
+        items = {i["id"]: i for i in data["items"] if i["id"] in batch["item_ids"]}
+        chosen = [(item["id"], reward) for item, reward in prepared]
+        warnings = {item["id"] for item, _ in prepared if item_retracted(item)}
+        if authority is not None:
+            if any(not row["checked"] or reward > config["auto_confirm_max"] or items[row["id"]].get("requires_preview")
+                   for row, reward in ((classify(item), r) for item, r in prepared)):
+                raise ValueError("所选条目已不符合免确认条件")
+            points = data.get("account_metrics", {}).get(account_id, {}).get("points")
+            if type(points) is not int:
+                raise ValueError("余额未知，请先同步积分")
+        total = sum(r for _, r in chosen)
+        if type(points) is int or authority is not None:
+            _, reason = app_settings.confirmation_block(data, account_id, total, exclude=item_ids, when=when, balance=points)
+            if reason:
+                raise ValueError(f"本次悬赏合计 {total} 积分，{reason}")
         stamp = now()
         for iid, reward in chosen:
-            items[iid].update(request_confirmed=True, request_confirmed_at=stamp, request_batch_id=batch_id, request_reward=reward, updated=stamp)
+            items[iid].update(request_confirmed=True, request_confirmed_at=stamp, request_batch_id=batch_id, request_reward=reward,
+                              request_auto_confirmed=authority is not None, request_mcp_auto_publish=background,
+                              reviewed_retraction=iid in warnings, requires_preview=False,
+                              resume_required=False, confirmation_wait=None, updated=stamp)
         batch["confirmed_at"] = stamp
         batch["confirmed_ids"] = sorted(set(batch.get("confirmed_ids", [])) | {i for i, _ in chosen})
         batch["prompted"] = True
+        if authority is None:
+            batch["auto_retry"] = []
         store.save()
-    store.event("已确认 %d 条向科研通求助，仅这些条目会被发布。" % len(chosen), kind="intake", batch_id=batch_id)
+        store.event("已确认 %d 条向科研通求助，仅这些条目会被发布。" % len(chosen), kind="intake", batch_id=batch_id)
     return len(chosen)
 
 

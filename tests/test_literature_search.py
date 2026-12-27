@@ -53,7 +53,7 @@ class PubMedTests(unittest.TestCase):
                           "222": {"title": "Retracted thing", "pubdate": "2020", "authors": [], "articleids": [], "pubtype": ["Retracted Publication"]}}}
 
     def test_query_passed_unchanged_and_records_mapped(self):
-        with patch("ablesci.papers.literature_search.get_json", side_effect=[self.SEARCH, self.SUMMARY]) as get, patch("ablesci.papers.literature_search.time.sleep"):
+        with patch("ablesci.papers.pubmed.get_json", side_effect=[self.SEARCH, self.SUMMARY]) as get, patch("ablesci.papers.pubmed.time.sleep"):
             result = search_pubmed("enterococcus[MeSH] AND optrA[tiab]", year_from=2010, year_to=2020, open_access=True, page_size=2)
         first = parse_qs(urlparse(get.call_args_list[0].args[0]).query)
         self.assertEqual(["enterococcus[MeSH] AND optrA[tiab] AND free full text[sb]"], first["term"])
@@ -66,7 +66,7 @@ class PubMedTests(unittest.TestCase):
         self.assertEqual("2", result["next_cursor"])
 
     def test_invalid_inputs_do_not_call_network(self):
-        with patch("ablesci.papers.literature_search.get_json") as get:
+        with patch("ablesci.papers.pubmed.get_json") as get:
             for kwargs in ({"query": ""}, {"query": "x", "cursor": "abc"}, {"query": "x", "page_size": 0}, {"query": "x", "year_from": 2026, "year_to": 2020}):
                 with self.assertRaises(ValueError):
                     search_pubmed(**kwargs)

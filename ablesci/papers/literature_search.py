@@ -8,7 +8,8 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 
 from ablesci.flow.core import doi_value
-from ablesci.papers.metadata import get_json, metadata_bytes, reconstruct_abstract
+from ablesci.papers.metadata import get_json, reconstruct_abstract
+from ablesci.papers.pubmed import pubmed_get
 
 _semantic_lock = threading.Lock()
 _last_semantic = 0.0
@@ -141,31 +142,12 @@ def works_by_filter(condition, size, key, *, seed=False):
     return _work_records(data, size, True), meta.get("count")
 
 
-EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
-_pubmed_lock = threading.Lock()
-_last_pubmed = 0.0
-
-
-def _pubmed_get(endpoint, params):
-    """NCBI allows 3 requests/s without a key: keep calls >= 0.4 s apart."""
-    global _last_pubmed
-    with _pubmed_lock:
-        delay = 0.4 - (time.monotonic() - _last_pubmed)
-        if delay > 0:
-            time.sleep(delay)
-        _last_pubmed = time.monotonic()
-        if endpoint == "efetch.fcgi":
-            url = EUTILS + endpoint + "?" + urlencode(dict(params, tool="KYTDL", retmode="xml"))
-            return metadata_bytes(url, "application/xml", 8_000_000)
-        return get_json(EUTILS + endpoint + "?" + urlencode(dict(params, tool="KYTDL", retmode="json")))
-
-
 def pubmed_abstracts(records):
     """One batch per result page, matched by PMID. Missing abstracts stay missing."""
     ids = {r["pmid"] for r in records}
     if not ids:
         return
-    raw = _pubmed_get("efetch.fcgi", dict(db="pubmed", id=",".join(sorted(ids))))
+    raw = pubmed_get("efetch.fcgi", dict(db="pubmed", id=",".join(sorted(ids))))
     if b"<!ENTITY" in raw:
         raise ValueError("PubMed 摘要含不支持的 XML 声明")
     abstracts = {}
@@ -210,9 +192,9 @@ def search_pubmed(query, cursor="*", year_from=None, year_to=None, open_access=F
     if year_from or year_to:
         params.update(datetype="pdat", mindate=str(year_from or 1800), maxdate=str(year_to or 2100))
     try:
-        found = (_pubmed_get("esearch.fcgi", params) or {}).get("esearchresult") or {}
+        found = (pubmed_get("esearch.fcgi", params) or {}).get("esearchresult") or {}
         ids = [i for i in found.get("idlist") or [] if str(i).isdigit()][:page_size]
-        summary = (_pubmed_get("esummary.fcgi", dict(db="pubmed", id=",".join(ids))) or {}).get("result") or {} if ids else {}
+        summary = (pubmed_get("esummary.fcgi", dict(db="pubmed", id=",".join(ids))) or {}).get("result") or {} if ids else {}
     except HTTPError as exc:
         if exc.code == 429:
             raise ValueError("PubMed 达到请求频率限制，请稍后重试") from None

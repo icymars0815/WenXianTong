@@ -1,4 +1,5 @@
 @echo off
+setlocal EnableExtensions DisableDelayedExpansion
 rem kytdl <command> [--json]  -  runs python -m ablesci from this folder's .venv
 set "APP_ROOT=%~dp0"
 set "APP_PY=%APP_ROOT%.venv\Scripts\python.exe"

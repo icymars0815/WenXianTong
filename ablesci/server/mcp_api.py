@@ -15,7 +15,6 @@ from ablesci.flow import intake, lookups
 from ablesci.website import publish_policy as pp
 from ablesci.papers import oa_fetch
 from ablesci.flow import settings as app_settings
-from ablesci.papers import zotero_bridge
 from ablesci.flow.core import doi_value, now, review_blockers, critical_title_difference
 from ablesci.flow.pipeline import stage_of, acquisition_state, account_publish_gate, pending_answer, next_step, ai_review_task, PIPELINE_RULES_VERSION
 
@@ -41,7 +40,6 @@ class ConfirmTokens:
     def cli_token(self, binding, rows, *, confirming, preview_id=None):
         """A separate CLI invocation may only consume the preview that the user saw."""
         key = binding[:2]
-        receipt = hashlib.sha256(json.dumps([binding, rows], sort_keys=True).encode()).hexdigest()[:16]
         with self.lock:
             current = self.clock()
             self.previews = {k: v for k, v in self.previews.items() if v[2] > current}
@@ -50,16 +48,16 @@ class ConfirmTokens:
                 if not previous or previous[:2] != (binding, rows):
                     self.previews.pop(key, None)
                     raise ValueError("缺少有效预览，或条目、版本、悬赏已改变。请去掉 --confirmed 重新预览")
-                if (preview_id is not None or previous[4]) and receipt != preview_id:
-                    raise ValueError("预览编号不符或近期有多份预览，请核对后用 --preview-id 指定已同意的预览")
-                return self.previews.pop(key)[3], receipt
-            ambiguous = bool(previous and (previous[4] or previous[:2] != (binding, rows)))
+                if not preview_id or previous[4] != preview_id:
+                    raise ValueError("必须指定本人同意的 --preview-id，编号无效请重新预览")
+                return self.previews.pop(key)[3], preview_id
+            receipt = secrets.token_hex(8)
             self.items = {t: v for t, v in self.items.items() if v[1] > current}
             if previous:
                 self.items.pop(previous[3], None)
             token = secrets.token_urlsafe(24)
             self.items[token] = (binding, current + self.ttl, rows)
-            self.previews[key] = (binding, rows, current + self.ttl, token, ambiguous)
+            self.previews[key] = (binding, rows, current + self.ttl, token, receipt)
             return token, receipt
 
     @staticmethod
@@ -110,8 +108,11 @@ class McpApi:
         return bool(prefs.get("mcp_website_actions") and prefs.get("mcp_actions_account", "default") == self.accounts.active_id)
 
     def need_permission(self):
+        reason = self.store.action_block(self.accounts.active_id)
+        if reason:
+            raise PermissionDenied(reason)
         if not self.allowed():
-            raise PermissionDenied("当前账户未开启 MCP 科研通操作权限，请在设置的 MCP 页中开启")
+            raise PermissionDenied("当前账户没有科研通操作授权。请先运行 kytdl ai on --auto-max 0 查看规则，由本人同意后加 --confirmed 开启")
 
     def item(self, item_id):
         item = self.store.get(item_id) if isinstance(item_id, str) else None
@@ -134,30 +135,59 @@ class McpApi:
             raise ValueError("不支持该操作")
         return method(body)
 
+    def do_recover(self, body):
+        from ablesci.flow import recovery
+        return recovery.review(self.store, self.accounts.active_id, confirmed=body.get("confirmed") is True)
+
     def do_task(self, body):
         from ablesci.flow import tasks
         return tasks.handle(self.store, self.accounts.active_id, self.pipeline, body)
 
     # ---- two-step confirmation ----
-    @staticmethod
-    def preview_rows(chosen):
-        return [dict(id=i["id"], title=i.get("title", ""), doi=i.get("doi", ""), reward=r,
-                     version=(i.get("oa_check") or {}).get("version") or "",
-                     retracted=bool(intake.classify(i)["retracted"])) for i, r in chosen]
+    def _prepare(self, active, batch_id, ids, rewards, *, single=None):
+        """Stage any price change inside the caller's transaction, including read-only previews."""
+        data = self.store.data
+        prefs = data.get("preferences", {})
+        previous = None
+        if single:
+            item = self.item(single)
+            if (item.get("batch_id") != batch_id or ids != [single]
+                    or not isinstance(rewards, dict) or set(rewards) != {single}):
+                raise ValueError("单篇改价必须指定原批次、条目和新的悬赏")
+            previous = {k: item.get(k) for k in ("request_reward", "request_confirmed", "publish_check", "publish_blocked", "status")}
+            if item.get("request_confirmed") or stage_of(item) == "attention":
+                intake.requeue_item(self.store, item, rewards[single], self.points())
+        chosen = intake.prepare_confirm(self.store, batch_id, ids, rewards, self.points(), active)
+        rows = []
+        for item, reward in chosen:
+            task = data.get("tasks", {}).get(item.get("task_id"), {})
+            budget = {k: task.get(k) for k in ("id", "budget", "max_reward", "no_paid_download")}
+            row = dict(id=item["id"], title=item.get("title", ""), doi=item.get("doi", ""), reward=reward,
+                       version=(item.get("oa_check") or {}).get("version") or "",
+                       retracted=intake.classify(item)["retracted"], budget=budget,
+                       single=single, previous_reward=(previous or {}).get("request_reward"))
+            identity = [item.get(k) for k in ("authors", "year", "submitted_reference", "task_mode", "task_version",
+                                              "request_reward", "request_confirmed", "metadata_ref")]
+            identity += [previous, prefs.get("mcp_action_generation", 0), app_settings.smart(prefs)]
+            row["identity"] = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+            rows.append(row)
+        return rows
 
     def do_confirm_preview(self, body):
         active = self.accounts.active_id
-        chosen = intake.prepare_confirm(self.store, body.get("batch_id"), body.get("item_ids"), body.get("rewards"), self.points(), active)
-        binding = ConfirmTokens.binding(body.get("batch_id"), active, [(i["id"], r) for i, r in chosen])
-        rows = self.preview_rows(chosen)
-        receipt = None
-        if body.get("cli_action") in ("preview", "confirm"):
-            token, receipt = self.tokens.cli_token(binding, rows, confirming=body["cli_action"] == "confirm",
-                                                    preview_id=body.get("preview_id"))
-        else:
-            token = self.tokens.issue(binding, rows)
-        return dict(batch_id=body["batch_id"], items=rows, estimated_points=sum(r for _, r in chosen), points_now=self.points(),
-                    confirm_token=token, preview_id=receipt, expires_in=self.tokens.ttl, permission=self.allowed(), session=bool(self.session()))
+        batch_id = body.get("batch_id")
+        with self.store.transaction(preview=True):
+            rows = self._prepare(active, batch_id, body.get("item_ids"), body.get("rewards"), single=body.get("single"))
+            binding = ConfirmTokens.binding(batch_id, active, [(r["id"], r["reward"]) for r in rows])
+            receipt = None
+            if body.get("cli_action") in ("preview", "confirm"):
+                token, receipt = self.tokens.cli_token(binding, rows, confirming=body["cli_action"] == "confirm",
+                                                        preview_id=body.get("preview_id"))
+            else:
+                token = self.tokens.issue(binding, rows)
+            public = [{k: v for k, v in row.items() if k not in ("identity", "single")} for row in rows]
+            return dict(batch_id=batch_id, items=public, estimated_points=sum(r["reward"] for r in rows), points_now=self.points(),
+                        confirm_token=token, preview_id=receipt, expires_in=self.tokens.ttl, permission=self.allowed(), session=bool(self.session()))
 
     def do_confirm(self, body):
         self.need_permission()
@@ -170,13 +200,15 @@ class McpApi:
             raise ValueError("条目与预览不一致；请重新预览")
         if isinstance(body.get("rewards"), dict) and any(dict(bound).get(k) != v for k, v in body["rewards"].items()):
             raise ValueError("悬赏与预览不一致；请重新预览")
-        with self.store.lock:
-            chosen = intake.prepare_confirm(self.store, body["batch_id"], ids, dict(bound), self.points(), active)
-            if active != self.accounts.active_id or sorted(rows, key=lambda r: r["id"]) != self.preview_rows(chosen):
+        with self.store.transaction():
+            self.need_permission()
+            if not rows or active != self.accounts.active_id:
+                raise ValueError("预览或账户已改变，请重新预览")
+            fresh = self._prepare(active, body["batch_id"], ids, dict(bound), single=rows[0].get("single"))
+            if sorted(rows, key=lambda r: r["id"]) != fresh:
                 raise ValueError("条目已改变，请重新预览")
-            count = intake.confirm(self.store, body["batch_id"], ids, dict(bound), self.points(), self.session(), active)
-        for iid in ids:
-            self.store.update(iid, request_mcp_auto_publish=True)
+            count = intake.confirm(self.store, body["batch_id"], ids, dict(bound), self.points(), self.session(), active,
+                                   background=True)
         self.kick()
         return dict(ok=True, confirmed=count, estimated_points=sum(r for _, r in bound))
 
@@ -194,7 +226,7 @@ class McpApi:
         stage = stage_of(item)
         if item.get("request_confirmed") is not True or stage not in ("queued", "submitted", "fulfilled", "awaiting_decision") or item.get("publish_blocked"):
             raise ValueError("仅已确认且无结果不确定或发布阻塞的求助可继续后台处理")
-        self.store.update(item["id"], request_mcp_auto_publish=True)
+        self.store.update(item["id"], request_mcp_auto_publish=True, resume_required=False)
         blocked = account_publish_gate(self.store.snapshot(), self.accounts.active_id)
         self.kick()
         return dict(ok=True, id=item["id"], queued=stage == "queued", continuing=True, stage=stage, gate=blocked,
@@ -221,33 +253,75 @@ class McpApi:
                     publish_wait_seconds=int(wait or 0), agent_busy=bool(getattr(self.pipeline.agent, "busy", False)))
 
     # ---- silent mode feedback: what needs the user or the AI, instead of pop-ups ----
-    def do_needs_attention(self, body):
+    def status(self, busy):
+        """One read-only snapshot for ordinary CLI polling. No full queue or report bodies on the wire."""
+        from ablesci.server.app_info import APP_VERSION
+        from ablesci.flow.pipeline import has_session
         snap = self.store.snapshot()
+        active = self.accounts.active_id
+        prefs = snap.get("preferences", {})
+        account = snap.get("account_metrics", {}).get(active, {})
+        items = [i for i in snap["items"] if i.get("account_id", "default") == active and i.get("source") != "demo"]
+        monitor = self.monitor.public(snap) if self.monitor else {}
+        session = has_session(account, items, self.accounts.has_cookie_file())
+        feed = self.do_needs_attention({}, snapshot=snap, monitor_view=monitor, session=session, compact=True)
+        batches = []
+        by_id = {i["id"]: i for i in items}
+        for batch in reversed(snap.get("batches", [])):
+            if batch.get("account_id", "default") != active:
+                continue
+            rows = [by_id[i] for i in batch["item_ids"] if i in by_id]
+            view = intake.public_batch(batch, rows, prefs, account.get("points"))
+            batches.append({k: view.get(k) for k in ("id", "phase", "current_step", "total")})
+            if len(batches) == 5:
+                break
+        allowed = bool(prefs.get("mcp_website_actions") and prefs.get("mcp_actions_account", "default") == active)
+        cfg = app_settings.smart(prefs)
+        return dict(papers=len(items), active_account_id=active, busy=busy, about=dict(version=APP_VERSION),
+                    settings=dict(ai_takeover=feed["ai_takeover"]), preferences=dict(mcp_website_actions=allowed),
+                    account=dict(points=account.get("points")), monitor={k: monitor.get(k) for k in
+                        ("enabled", "next_sync_at", "last_sync_at", "login_required", "interval_seconds", "band", "reason")},
+                    pipeline=dict(gate=feed["gate"]), batches=batches, attention=feed,
+                    authority=dict(site=allowed, automatic=feed["ai_takeover"], auto_max=cfg["auto_confirm_max"],
+                                   continuing=sum(bool(i.get("request_mcp_auto_publish")) and stage_of(i) != "done" for i in items),
+                                   paused=sum(bool(i.get("resume_required") or i.get("confirmation_wait")) for i in items),
+                                   spent_today=app_settings.spent_today(account), pending_today=app_settings.pending_today(account),
+                                   daily_cap=cfg["daily_cap"] if feed["ai_takeover"] else None))
+
+    def do_needs_attention(self, body, *, snapshot=None, monitor_view=None, session=None, compact=False):
+        snap = snapshot if snapshot is not None else self.store.snapshot()
         prefs = snap.get("preferences", {})
         active = self.accounts.active_id
         mine = [i for i in snap["items"] if i.get("source") != "demo" and i.get("account_id", "default") == active]
         rows = []
         for i in mine:
             stage = stage_of(i)
+            if compact and stage not in ("awaiting_decision", "oa_review", "attention"):
+                continue
             note = redact(i.get("note") or i.get("website_status") or "", self.store.root)
             row = None
             task = ai_review_task(i) if app_settings.ai_takeover(prefs, active) else None
+            if stage in ("awaiting_decision", "oa_review"):
+                from ablesci.flow.pipeline import automatic_pending
+                if automatic_pending(i, prefs, active) and not self.store.action_block(active):
+                    continue
             if task:
                 row = dict(kind="pending_ai_review", reason=task["hint"], next=task["next"], since=task["since"],
                            minutes=task["minutes"], escalate=task["escalate"], preprint_doi=task["preprint_doi"] or None)
             elif stage == "awaiting_decision":
                 v = (i.get("verification") or {}).get("status")
                 row = dict(kind="decide_answer", reason="已下载应助文件，核对结果：%s" % v,
-                           next="get_result(id) and show the user; then adopt_paper(id, confirmed=true) or reject_paper(...)")
+                           next=f"kytdl result {i['id']} --json，请本人决定是否采纳或驳回")
             elif stage == "fulfilled":
-                row = dict(kind="answer_ready", reason="已有应助文件待下载", next="download_paper(id)")
+                row = dict(kind="answer_ready", reason="已有应助文件待下载", next=f"kytdl result {i['id']} --json")
             elif stage == "oa_review":
-                row = dict(kind="oa_review", reason="免费全文核对未完全匹配", next="get_result(id), then resolve_oa_review(id, keep|site_fallback, confirmed=true)")
+                row = dict(kind="oa_review", reason="免费全文核对未完全匹配", next=f"kytdl result {i['id']} --json，核对后使用 kytdl resolve")
             elif stage == "attention" and not (i.get("source") == "import" and i.get("request_confirmed") is not True and not i.get("publish_check")):
                 kind = (i.get("publish_check") or {}).get("kind") or ""
                 row = dict(kind="stopped:" + kind if kind else "stopped", reason=note,
-                           next="requeue_request(id, reward?, confirmed=true) then confirm_batch" if i.get("source") == "import" and not i.get("publish_action") and not i.get("assist_url")
-                           else "tell the user to check 科研通 我的求助; nothing is retried automatically")
+                           next=f"kytdl confirm {i['id']} --reward <积分> --json" if i.get("batch_id") and i.get("source") == "import" and not i.get("publish_action") and not i.get("assist_url")
+                           else f"kytdl result {i['id']} --json" if i.get("source") == "import"
+                           else "请本人核对科研通「我的求助」，再运行 kytdl sync")
             elif (i.get("oa_check") or {}).get("status") == "needs_human" and stage == "queued" and i.get("request_confirmed") is not True:
                 row = dict(kind="oa_needs_human", reason="出版社页面需人工验证", next="ask the user, or let it go to 科研通 via the confirm table")
             elif i.get("publish_retry") and stage == "queued":
@@ -256,31 +330,40 @@ class McpApi:
                 rows.append(dict(row, id=i["id"], title=(i.get("title") or i.get("doi") or "")[:100], stage=stage,
                                  blocks_new_requests=pending_answer(i)))
         account = []
-        monitor = self.monitor.public() if self.monitor else {}
+        monitor = monitor_view if monitor_view is not None else (self.monitor.public() if self.monitor else {})
+        blocked = self.store.action_block(active)
+        if blocked:
+            account.append(dict(kind="safety_hold", reason=blocked, next="kytdl recover" if not self.store.storage_failed else "kytdl doctor"))
+        for item in mine:
+            wait = item.get("confirmation_wait")
+            if wait and not any(row.get("kind") == wait["kind"] for row in account):
+                account.append(dict(kind=wait["kind"], reason=wait["reason"], next="kytdl sync" if wait["kind"] == "reserve" else "次日重新核对额度"))
+        if any(i.get("resume_required") for i in mine):
+            account.append(dict(kind="paused", reason="有已暂停的未发布求助，请逐篇重新预览", next="kytdl task list"))
         if monitor.get("login_required"):
-            account.append(dict(kind="login_required", reason="科研通登录已失效", next="website_action('login') opens a login window for the user"))
-        if not self.session():
-            account.append(dict(kind="no_session", reason="未检测到科研通登录", next="website_action('login')"))
+            account.append(dict(kind="login_required", reason="科研通登录已失效", next="kytdl login"))
+        if not (self.session() if session is None else session):
+            account.append(dict(kind="no_session", reason="未检测到科研通登录", next="kytdl login"))
         setup = []
         if not prefs.get("oa_contact_email"):
             setup.append(dict(kind="oa_contact_email", reason="未设置联系邮箱：Unpaywall 免费全文来源不会被查询，OpenAlex/Crossref 也不在礼貌池",
-                              next="ask the user to enter an e-mail in the App settings (free; only sent to OpenAlex/Crossref/Unpaywall)"))
+                              next="kytdl email 查看联系邮箱设置"))
         if not prefs.get("mcp_website_actions"):
-            setup.append(dict(kind="mcp_permission", reason="MCP 科研通操作权限未开启", next="the user enables it in the App settings (MCP page)"))
+            setup.append(dict(kind="mcp_permission", reason="科研通操作权限未开启", next="kytdl ai on --auto-max 0 查看授权规则"))
         smart = app_settings.smart(prefs)
         account_now = snap.get("account_metrics", {}).get(active, {})
         if not smart["enabled"]:
             setup.append(dict(kind="smart_mode_off", reason="智能模式未开启：中途可能因权限、最低悬赏上调或同步设置而停下",
-                              next="suggest the user turns on 智能模式 in the App settings (one switch; it shows exactly what it sets)"))
+                              next="kytdl ai on 查看规则，本人同意后加 --confirmed"))
         else:
             task = app_settings.daily_cap_task(prefs, account_now, mine)
             if task:
+                account = [a for a in account if a["kind"] != "daily_cap"]
                 account.append(dict(task, reason=task["prompt"]))
-        zcfg = zotero_bridge.settings(prefs)
-        if not zcfg["enabled"] and not zcfg["prompted"] and zotero_bridge.status()["running"]:
-            setup.append(dict(kind="zotero_available", reason="检测到 Zotero 正在运行，Zotero 联动未开启（可选）：求助前按 DOI 查重，核对通过的全文自动存入 Zotero",
-                              next="询问一次是否开启库存查询和核对后自动入库；同意后 kytdl zotero on --confirmed；分类可用 --collection 指定"))
-        elif zcfg["check"] and zotero_bridge.status()["running"] and not zotero_bridge.status()["local_api"]:
+        zcfg = app_settings.zotero_settings(prefs)
+        connector = app_settings.zotero_module() if zcfg["check"] and not compact else None
+        health = connector.status() if connector else {}
+        if health.get("running") and not health.get("local_api"):
             setup.append(dict(kind="zotero_local_api_off", reason="Zotero 联动已开启，但 Zotero 本地接口未开启，无法查重（存入不受影响）",
                               next="tell the user: Zotero 设置 > 高级 > 勾选“允许其他应用程序与 Zotero 通信”"))
         if (prefs.get("publish_raise_mode") or "ask") != "auto":
@@ -288,7 +371,10 @@ class McpApi:
         takeover = app_settings.ai_takeover(prefs, active)
         if takeover:   # the AI flow already covers these; only real blockers and optional extras remain
             setup = [dict(s, optional=True) if s["kind"] == "oa_contact_email" else s for s in setup if s["kind"] not in app_settings.AI_HIDDEN_SETUP]
-        return dict(items=rows[:40], account=account, setup=setup, points=self.points(),
+        if compact:
+            rows = [r for r in rows if r["kind"] in ("pending_ai_review", "decide_answer", "oa_review") or r["kind"].startswith("stopped")]
+            rows.sort(key=lambda r: (not r.get("escalate"), -int(r.get("minutes") or 0)))
+        return dict(items=rows[:40], account=account, setup=setup, points=account_now.get("points"),
                     gate=account_publish_gate(snap, active), ai_takeover=takeover,
                     note="静默模式：AI 驱动期间不弹窗；以上内容请转告用户或按 next 处理")
 
@@ -297,11 +383,14 @@ class McpApi:
         if body.get("confirmed") is not True or not isinstance(body.get("enabled"), bool):
             raise ValueError("请先问用户是否开启 Zotero 联动，按用户回答带 enabled 和 confirmed=true")
         changes = {key: body[key] for key in ("enabled", "check", "save", "collection") if key in body}
-        self.store.update_preferences(**zotero_bridge.validate(changes))
+        connector = app_settings.zotero_module(required=True) if body["enabled"] else None
+        self.store.update_preferences(**app_settings.validate_zotero(changes))
         self.store.event("Zotero 联动已" + ("开启" if body["enabled"] else "保持关闭") + "（外部工具按用户回答设置）", kind="zotero")
-        return dict(ok=True, zotero=dict(zotero_bridge.settings(self.store.snapshot().get("preferences", {})), **zotero_bridge.status(fresh=True)))
+        cfg = app_settings.zotero_settings(self.store.snapshot().get("preferences", {}))
+        return dict(ok=True, zotero=dict(cfg, **(connector.status(fresh=True) if connector else {})))
 
     def do_zotero_status(self, body):
+        zotero_bridge = app_settings.zotero_module(required=True)
         return dict(ok=True, **zotero_bridge.readiness(self.store.snapshot().get("preferences", {}), fresh=True))
 
     def do_reference_check(self, body):
@@ -324,6 +413,7 @@ class McpApi:
         doi = doi_value(str(body.get("doi") or ""))
         if not doi:
             raise ValueError("需要有效 DOI")
+        zotero_bridge = app_settings.zotero_module(required=True)
         try:
             result = zotero_bridge.find(doi)
             return dict(ok=True, state="found" if result["found"] else "not_found", doi=doi, **result,
@@ -442,7 +532,7 @@ class McpApi:
         ack = body.get("ack")
         with notifier.lock:
             active = self.accounts.active_id
-            entries = notifier.inbox(include_acked=body.get("all") is True)
+            entries = notifier.inbox(include_acked=body.get("all") is True, active=active)
             if before is not None:
                 entries = [e for e in entries if e["seq"] < before]
             page = entries[-limit:]
@@ -460,11 +550,11 @@ class McpApi:
                 if any(type(s) is not int or s <= 0 for s in ack):
                     raise ValueError("消息序号须为正整数")
                 page = [e for e in entries if e["seq"] in ack]
-                acknowledged = notifier.ack(ack)
+                acknowledged = notifier.ack([e["seq"] for e in page])
             elif body.get("remember") is True:
                 self.inbox_pages[active] = {e["seq"]: e["message"] for e in page}
             cursor = page[0]["seq"] if page and entries[0]["seq"] < page[0]["seq"] else None
-            return dict(entries=page, unread=len(notifier.inbox()), next_before=cursor, acknowledged=acknowledged)
+            return dict(entries=page, unread=len(notifier.inbox(active=active)), next_before=cursor, acknowledged=acknowledged)
 
     # ---- re-queue / change reward of a confirmed but unpublished request ----
     def do_requeue(self, body):
@@ -481,7 +571,13 @@ class McpApi:
     def do_result(self, body):
         item = self.item(body.get("id"))
         stage = stage_of(item)
-        path = intake.completed_pdf_path(self.store, item) if stage == "done" else self.pdf_path(item)
+        from ablesci.flow import fulfillment
+        from ablesci.flow.core import retracted_dois, item_retracted
+        from ablesci.flow.pipeline import automatic_pending as can_finish
+        snapshot = self.store.snapshot()
+        warnings = retracted_dois(snapshot)
+        verdict = fulfillment.evaluate(self.store, item, warnings=warnings) if stage == "done" else {}
+        path = Path(verdict["path"]) if verdict.get("path") else self.pdf_path(item) if stage != "done" else None
         try:
             size = path.stat().st_size if path else 0
         except OSError:
@@ -490,18 +586,21 @@ class McpApi:
         b = v.get("bibliography") or {}
         retraction = v.get("retraction") or (item.get("metadata") or {}).get("retraction") or {}
         check = item.get("oa_check") or {}
-        snapshot = self.store.snapshot()
         acquisition = acquisition_state(item, account_publish_gate(snapshot, self.accounts.active_id))
-        if stage == "done" and item.get("pdf") and path is None:
-            acquisition = dict(code="file_unavailable", label="PDF 缺失、不可读或与核验记录不符")
-        automatic_pending = (app_settings.ai_takeover(snapshot.get("preferences", {}), self.accounts.active_id)
-                             and stage in ("awaiting_decision", "oa_review") and ai_review_task(item) is None)
+        if verdict and verdict["status"] != "done":
+            acquisition = dict(code=verdict["status"], label=verdict["reason"])
+        automatic_pending = (not self.store.action_block(self.accounts.active_id)
+                             and can_finish(item, snapshot.get("preferences", {}), self.accounts.active_id))
+        if item_retracted(item) or item.get("doi") in warnings:
+            retraction = dict(retraction, retracted=True)
         result = dict(
             id=item["id"], title=item.get("title", ""), doi=item.get("doi", ""), stage=stage, has_pdf=path is not None,
-            automatic_pending=automatic_pending,
+            automatic_pending=automatic_pending, deliverable=bool(path and verdict.get("status") == "done"),
+            delivery_status=verdict.get("status", "pending"), delivery_reason=verdict.get("reason", ""),
             reference_check=item.get("reference_check"), retry=lookups.pending(item),
             acquisition=acquisition,
-            local_path=str(path) if path else "", original_filename=item.get("original_filename", ""), local_filename=item.get("local_filename", "") or (path.name if path else ""),
+            local_path=str(path) if path and verdict.get("status") == "done" else "",
+            review_path=str(path) if path and stage != "done" else "", original_filename=item.get("original_filename", ""), local_filename=item.get("local_filename", "") or (path.name if path else ""),
             size_bytes=size,
             verification=dict({k: v.get(k) for k in ("status", "identity_status", "completeness", "reason", "title_score", "primary_dois", "pages", "title_text_order", "title_critical_tokens", "document_kind", "review_blockers", "version_marker", "verified_from", "markdown_path", "manifest_path", "markdown_sha256")},
                               bibliography={k: b.get(k) for k in ("status", "sources", "title_status", "author_status", "abstract_status", "abstract_score", "matched_authors", "missing_authors")}),
@@ -597,9 +696,9 @@ class McpApi:
         if not doi:
             raise ValueError("DOI 格式不正确")
         record = dict(doi=doi, title="", format="oa", authors=[])
-        result = intake.local_results(self.store, [record])[0] or intake.queue_record(self.store, record, self.accounts.active_id)
-        if result.get("status") == "done":
-            return dict(ok=True, started=False, **result)
+        result = intake.local_results(self.store, [record])[0] or intake.queue_record(self.store, record, self.accounts.active_id, free_only=True)
+        if result.get("status") in ("done", "needs_check", "reference_mismatch"):
+            return dict(ok=result.get("status") == "done", started=False, **result)
         item_id = result["id"]
         item = self.store.get(item_id)
         if item and item.get("pdf"):

@@ -94,6 +94,7 @@ class Notifier:
 
     def __init__(self, store, sink=None, clock=lambda: datetime.now().astimezone()):
         self.store, self.sink, self.clock = store, sink, clock
+        self.active_account = lambda: "default"
         self.lock = threading.RLock()
         with store.lock:
             self.state = store.data.setdefault("notifications", {"seen": [], "pending": []})
@@ -117,38 +118,71 @@ class Notifier:
                 self.state["seen"].remove(pair)
                 self._save()
 
+    def _owner(self, key):
+        parts = key.split(":")
+        target = parts[1] if parts[0] in ("batch", "publish", "blocked") and len(parts) > 1 else parts[0]
+        if parts[0] == "account" and len(parts) > 1:
+            if parts[1] in ("daily_cap", "zotero") and len(parts) > 2:
+                return parts[2], ""
+            return (self.active_account() if parts[1] == "pipeline-restart" else parts[1]), ""
+        if parts[0] == "sync":
+            return self.active_account(), ""
+        with self.store.lock:
+            data = self.store.data
+            rows = data.get("batches", []) if key.startswith("batch:") else data["items"]
+            row = next((r for r in rows if r["id"] == target), None)
+            if not row and key.startswith("batch:"):
+                row = data.get("tasks", {}).get(target)
+            return (row.get("account_id", "default") if row else self.active_account()), target
+
     def to_inbox(self, kind, key, title, message):
         inbox = self.state.setdefault("inbox", [])
-        # One website stop often arrives twice (publish notice + the item's "needs action"; real 2026-11-09): an unread
-        # entry from the last 10 minutes whose text contains the other is the same news, so keep only one.
+        account, target = self._owner(key)
+        batch = key.startswith("batch:")
+        seq = max(int(self.state.get("inbox_seq") or 0), inbox[-1]["seq"] if inbox else 0) + 1
         cutoff = (datetime.now().astimezone() - timedelta(minutes=10)).isoformat(timespec="seconds")
-        for old in inbox[-10:]:
-            if (not old.get("acked") and old.get("time", "") >= cutoff and min(len(old.get("message") or ""), len(message or "")) >= 10
-                    and (not key.startswith("batch:") or old.get("key") == key)
-                    and (old["message"] in message or message in old["message"])):
-                if len(message) > len(old["message"]):
-                    old.update(message=message, kind=kind, title=title)
-                    if not key.startswith(("batch:", "account", "sync")):
-                        old["item_id"] = key.split(":")[0]
-                return
-        seq = (inbox[-1]["seq"] + 1) if inbox else int(self.state.get("inbox_seq") or 0) + 1
+        for old in reversed(inbox):
+            task_revision = (batch and old.get("key") == key and old.get("title") == title == "文献任务进度")
+            if (old.get("acked") or old.get("account_id", "default") != account
+                    or (not task_revision and old.get("time", "") < cutoff)
+                    or old.get("item_id", "") != ("" if batch else target)
+                    or old.get("batch_id", "") != (target if batch else "")):
+                continue
+            same = task_revision or (old["key"] == key and old["kind"] == kind and old["title"] == title)
+            # A publish stop is also observed by the monitor. Only merge the two
+            # descriptions when both identify this exact paper and the same stop.
+            overlap = (target and not batch and {kind, old["kind"]} <= {"min_bounty", "needs_action"}
+                       and (key.startswith("publish:") or old["key"].startswith("publish:"))
+                       and min(len(old["message"]), len(message)) >= 10
+                       and (old["message"] in message or message in old["message"]))
+            if same or overlap:
+                if (old["message"] == message and old["kind"] == kind) or (overlap and not same and message in old["message"]):
+                    return
+                old.update(acked=True, superseded=seq)
+                break
         self.state["inbox_seq"] = seq
-        target = key.split(":", 1)[1] if key.startswith("batch:") else ("" if key.startswith(("account", "sync")) else key.split(":")[0])
+        if kind == "needs_action" and title == "文件待复核" and target:
+            # A changed file or a late retraction invalidates any unread success for this item.
+            for old in inbox:
+                if (old.get("account_id", "default") == account and old.get("item_id") == target
+                        and not old.get("acked") and old["kind"] in FINAL_KINDS):
+                    old.update(acked=True, superseded=seq)
         if kind in FINAL_KINDS and target and not key.startswith("batch:"):
             # The paper has its final result: earlier unread problems for it are no longer news (marked superseded).
             for old in inbox:
-                if old.get("item_id") == target and not old.get("acked"):
+                if old.get("account_id", "default") == account and old.get("item_id") == target and not old.get("acked"):
                     old.update(acked=True, superseded=seq)
         inbox.append(dict(seq=seq, time=datetime.now().astimezone().isoformat(timespec="seconds"), kind=kind, title=title,
-                          message=message, key=key, item_id="" if key.startswith("batch:") else target,
+                          message=message, key=key, account_id=account, item_id="" if key.startswith("batch:") else target,
                           batch_id=target if key.startswith("batch:") else "", acked=False))
         # Keep every unread result, including those older than the history window.
         if len(inbox) > INBOX_KEEP:
             inbox[:-INBOX_KEEP] = [e for e in inbox[:-INBOX_KEEP] if not e.get("acked")]
 
-    def inbox(self, include_acked=False):
+    def inbox(self, include_acked=False, *, active=None):
         with self.lock:
-            return [dict(e) for e in self.state.get("inbox", []) if include_acked or not e.get("acked")]
+            return [dict(e) for e in self.state.get("inbox", [])
+                    if (active is None or e.get("account_id", "default") == active) and (include_acked or not e.get("acked"))]
 
     def resolve_inbox(self, prefix, keep=None):
         """Retire an obsolete limit question after approval/day rollover; retain its audit record."""
@@ -205,8 +239,13 @@ class Notifier:
         with self.lock:
             pair = [str(key), kind]
             if pair in self.state["seen"]:
-                return "duplicate"
-            self.state["seen"].append(pair)
+                prior = next((e for e in reversed(self.state.get("inbox", []))
+                              if e["key"] == str(key) and e["kind"] == kind and e["title"] == title
+                              and e.get("account_id", "default") == self._owner(str(key))[0]), None)
+                if not prior or prior["message"] == message:
+                    return "duplicate"
+            else:
+                self.state["seen"].append(pair)
             cfg = self.cfg()
             now = self.clock()
             if self.takeover():

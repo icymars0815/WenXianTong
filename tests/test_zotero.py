@@ -270,9 +270,9 @@ class PipelineZoteroTests(unittest.TestCase):
         self.pipeline.zotero_check(other)
         self.assertEqual(("in_zotero_no_pdf", True), (lambda r: (r["code"], r["checked"]))(intake.classify(self.store.get(other))))
 
-    def test_opt_in_is_asked_once_and_mcp_needs_confirmation(self):
+    def test_disabled_zotero_is_not_probed_and_enabling_requires_confirmation(self):
         feed = self.server.mcp_api.do_needs_attention({})
-        self.assertIn("zotero_available", {h["kind"] for h in feed["setup"]})
+        self.assertNotIn("zotero_available", {h["kind"] for h in feed["setup"]})
         with self.assertRaises(ValueError):
             self.server.mcp_api.do_zotero_settings({"enabled": True})
         out = self.server.mcp_api.do_zotero_settings({"enabled": False, "confirmed": True})

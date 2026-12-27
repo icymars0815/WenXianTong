@@ -393,7 +393,7 @@ class NeedsAttentionTests(unittest.TestCase):
         kinds = {r["id"]: r["kind"] for r in feed["items"]}
         self.assertEqual("decide_answer", kinds[answered])
         self.assertEqual("stopped:lookup_mismatch", kinds[stopped])
-        self.assertIn("requeue_request", next(r for r in feed["items"] if r["id"] == stopped)["next"])
+        self.assertEqual(f"kytdl result {stopped} --json", next(r for r in feed["items"] if r["id"] == stopped)["next"])
         self.assertIn("oa_contact_email", {h["kind"] for h in feed["setup"]})
 
 

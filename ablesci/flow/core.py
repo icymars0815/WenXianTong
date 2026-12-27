@@ -1,4 +1,6 @@
 """Local queue and PDF identity checks. No website writes or accept/reject requests."""
+from contextlib import contextmanager
+from copy import deepcopy
 import hashlib
 import json
 import os
@@ -16,8 +18,9 @@ from urllib.parse import urlparse, parse_qs
 import pymupdf
 
 from ablesci.system.applog import AppLog
+from ablesci.flow import recovery
 
-DOI_RE = re.compile(r"10\.\d{4,9}/[^\s<>\"\u201c\u201d]+", re.I)
+DOI_RE = re.compile(r"10\.\d{4,9}/[^\s<>\"\u201c\u201d，。；！？、：（）【】《》」』]+", re.I)
 
 
 def now():
@@ -49,8 +52,11 @@ def doi_value(text):
     if not match:
         return ""
     value = match.group()
+    if re.search(r"(?:https?://)?(?:dx\.)?doi\.org/$", text[:match.start()], re.I):
+        value = re.split(r"[?#]", value, maxsplit=1)[0]
     while value:
-        if value[-1] in ".,;" or (value[-1] == ")" and value.count(")") > value.count("(")):
+        pairs = {")": "(", "]": "[", "}": "{"}
+        if value[-1] in ".,;" or (value[-1] in pairs and value.count(value[-1]) > value.count(pairs[value[-1]])):
             value = value[:-1]
         else:
             break
@@ -93,6 +99,17 @@ def is_retracted(metadata):
         if isinstance(update, dict) and str(update.get("type", "")).lower().replace(" ", "_") in RETRACTION_TYPES and update.get("role", "paper") == "paper":
             return True
     return info.get("retracted")
+
+
+def item_retracted(item):
+    """A known retraction remains a warning even when a later lookup omits the field."""
+    return bool(item.get("retraction_warning") or "retracted" in review_blockers(item.get("verification"))
+                or any(is_retracted(record) is True for record in (
+                    item.get("metadata_ref"), item.get("metadata"), (item.get("reference_check") or {}).get("record"))))
+
+
+def retracted_dois(data):
+    return {doi_value(i["doi"]) for i in data["items"] if i.get("doi") and item_retracted(i)}
 
 
 def site_url(url, path):
@@ -445,19 +462,32 @@ def write_json_durable(path, data):
             if getattr(exc, "winerror", None) not in (5, 32, 33) or time.monotonic() >= deadline:
                 raise
             time.sleep(0.02)
+    return payload
 
 
-def read_json_with_backup(path):
+def read_json_with_backup(path, validate=None):
     """-> (data, recovered). Falls back to <name>.bak when the main file does not parse; raises only if both are unusable."""
     path = Path(path)
     try:
-        return json.loads(path.read_text("utf-8")), False
-    except ValueError as first:
+        data = json.loads(path.read_text("utf-8"))
+        if validate:
+            validate(data)
+        return data, False
+    except (ValueError, FileNotFoundError) as first:
         backup = path.with_suffix(path.suffix + ".bak")
         try:
-            return json.loads(backup.read_text("utf-8")), True
+            data = json.loads(backup.read_text("utf-8"))
+            if validate:
+                validate(data)
+            return data, True
         except (OSError, ValueError):
             raise first
+
+
+def _validate_queue(data):
+    if (not isinstance(data, dict) or not isinstance(data.get("items"), list)
+            or not all(isinstance(i, dict) and i.get("id") for i in data["items"])):
+        raise ValueError("文献队列格式无效，不能作为空队列启动")
 
 
 class Store:
@@ -469,23 +499,32 @@ class Store:
         self.lock = threading.RLock()
         self._site_spending_locks = {}
         self.delivery_lock = threading.Lock()
+        self.delivery_checks = {}   # background invalidation only, never used to approve delivery
+        self.creation_lock = threading.Lock()
         self.research_lock = threading.Lock()
         self.log = AppLog(self.root / "logs")
         self.file = self.root / "queue.json"
+        self.action_file = self.root / "queue.actions.json"
+        self._depth = 0
+        self._dirty = self.storage_failed = False
         recovered = False
-        if self.file.exists():
-            self.data, recovered = read_json_with_backup(self.file)
+        if self.file.exists() or self.file.with_suffix(".json.bak").exists() or self.action_file.exists():
+            self.data, recovered = read_json_with_backup(self.file, _validate_queue)
         else:
             self.data = {"items": [], "events": []}
         self.data.setdefault("items", [])
         self.data.setdefault("events", [])
+        self._saved = json.dumps(self.data).encode()
+        self._checkpoint = None
+        if recovered:
+            recovery.restore(self.data, self.action_file, now())
         dirty = recovered
         for item in self.data["items"]:
             status = item.get("status")
             if status == "downloading":
                 item.update(status="attention", note="上次服务在下载中退出；请检查本地文件后手动重试")
                 dirty = True
-            elif status == "publishing" or any((item.get(k) or {}).get("status") == "attempted" for k in ("publish_action", "adopt_action", "reject_action")):
+            if status == "publishing" or any((item.get(k) or {}).get("status") == "attempted" for k in ("publish_action", "adopt_action", "reject_action")):
                 # Never auto-retry an action that was in flight: the site may or may not have accepted it.
                 for key in ("publish_action", "adopt_action", "reject_action"):
                     if (item.get(key) or {}).get("status") == "attempted":
@@ -500,18 +539,84 @@ class Store:
         if dirty:
             self.save()
         if recovered:
-            msg = "queue.json 无法读取，已从上一份完好的备份（queue.json.bak）恢复，最近的改动可能丢失，请核对。"
+            msg = "queue.json 无法读取，已从上一份完好的备份（queue.json.bak）恢复，最近的改动可能丢失。" + recovery.HOLD
             self.log.write("store", "load", "warn", message=msg)
             self.event(msg, kind="needs_action", action="pin")
 
+    def _restore(self, payload):
+        restored = json.loads(payload)
+        # The monitor and notifier hold references to these dictionaries for their lifetime.
+        for key in ("notifications", "monitor"):
+            live = self.data.get(key)
+            if isinstance(live, dict):
+                live.clear()
+                live.update(restored.get(key, {}))
+                if key == "notifications":
+                    for field in ("seen", "pending", "inbox"):
+                        live.setdefault(field, [])
+                restored[key] = live
+        self.data.clear()
+        self.data.update(restored)
+
+    def check_storage(self):
+        if self.storage_failed:
+            raise ValueError(recovery.STORAGE_ERROR)
+
+    def action_block(self, account_id):
+        with self.lock:
+            return recovery.STORAGE_ERROR if self.storage_failed else recovery.blocked(self.data, account_id)
+
+    @contextmanager
+    def transaction(self, *, preview=False):
+        """One commit for a group of local changes. Never hold this lock for external actions."""
+        with self.lock:
+            before = json.dumps(self.data) if preview or not self._depth else None
+            prior_dirty = self._dirty
+            self._depth += 1
+            try:
+                yield self.data
+            except BaseException:
+                if before is not None and not preview:
+                    self._restore(before)
+                    self._dirty = prior_dirty
+                raise
+            finally:
+                self._depth -= 1
+                if preview:
+                    self._restore(before)
+                    self._dirty = prior_dirty
+            if not self._depth and self._dirty:
+                self._dirty = False
+                self.save()
+
     def save(self):
         with self.lock:
-            write_json_durable(self.file, self.data)
+            if self._depth:
+                self._dirty = True
+                return
+            try:
+                # Write the small checkpoint first. A crash can leave an extra uncertain
+                # operation, never permission to retry a click missing from the backup.
+                state = recovery.checkpoint(self.data)
+                stamp = json.dumps(state, sort_keys=True)
+                if stamp != self._checkpoint and (state or self.action_file.exists()):
+                    write_json_durable(self.action_file, state or dict(items={}, accounts={}, charges={}))
+                self._checkpoint = stamp
+                self._saved = write_json_durable(self.file, self.data)
+            except Exception:
+                self.storage_failed = True
+                self._restore(self._saved)
+                raise
 
     def mutate(self, change):
         """Run change(data) under the store lock and save: the only way for other modules to edit store.data directly."""
         with self.lock:
-            result = change(self.data)
+            try:
+                result = change(self.data)
+            except Exception:
+                if not self._depth:
+                    self._restore(self._saved)
+                raise
             self.save()
             return result
 
@@ -528,7 +633,7 @@ class Store:
 
     def get(self, item_id):
         with self.lock:
-            return next((dict(i) for i in self.data["items"] if i["id"] == item_id), None)
+            return next((deepcopy(i) for i in self.data["items"] if i["id"] == item_id), None)
 
     def _duplicates(self, title, doi, source, fields):
         for item in self.data["items"]:
@@ -576,11 +681,18 @@ class Store:
         with self.lock:
             for item in self.data["items"]:
                 if item["id"] == item_id:
-                    fields = change(self.data, item)
+                    try:
+                        fields = change(self.data, item)
+                    except Exception:
+                        if not self._depth:
+                            self._restore(self._saved)
+                        raise
                     if fields is None:
                         return False
                     track = not local_library.TRACKED_FIELDS.isdisjoint(fields)
                     previous = local_library.tracking_key(item) if track else None
+                    if item_retracted(item) and fields.get("doi", item.get("doi")) == item.get("doi"):
+                        item["retraction_warning"] = True
                     item.update(fields, updated=now())
                     if track:
                         current = local_library.tracking_key(item)

@@ -390,34 +390,19 @@ class S5DifferentPaper(DecisionBase):
     def test_conflict_detected_with_user_doi(self):
         item_id = self.receive(other_paper_pdf())
         after = self.item(item_id)
-        v = after["verification"] or after["rejected_files"][0]["verification"]   # auto mode has already archived it
+        v = after["verification"]
         self.assertEqual(("conflict", ["10.9999/other.77"]), (v["status"], v["primary_dois"]))
         self.assertLess(v["title_score"], 65)
         decision = after["rejection"] or {}
-        if not self.auto:
-            self.assertTrue(decision["definite_mismatch"])
-            self.assertEqual(("ask_user", "file_mismatch"), (decision["action"], decision["category"]))
-            self.assert_handed_over(item_id, "awaiting_decision")
-            self.assert_no_auto_reject(item_id)
-            path, data = self.reject_by_human(item_id, "file_mismatch")
-            self.assert_released(item_id, path, data)
-            self.assertFalse(self.item(item_id)["rejected_files"][0]["reject_action"]["automatic"])
-        else:
-            # the one automatic reject: first-page DOI is another paper AND the title does not fit
-            rec = after["rejected_files"][0]["reject_action"]
-            self.assertEqual(("confirmed", "file_mismatch", True), (rec["status"], rec["category"], rec["automatic"]))
-            self.assertTrue(rec["reason"].startswith("文件不一致："))
-            self.controls.click.assert_called_once()
-            archived = self.store.root / after["rejected_files"][0]["pdf"]
-            self.assertEqual(self.data, archived.read_bytes())                      # kept on disk, byte for byte
-            self.assertEqual("submitted", stage_of(after))
-            self.assertFalse(gate(self.items())["blocked"])
-            self.assertEqual("publish", self.plan()["action"])
-            self.assertEqual("publish", self.pipeline.tick()["action"])
-            self.assertEqual([("publish", self.next_id)], self.fake.enqueued)
-            # the panel tells the person what happened, with item and action
-            done = self.events_for(item_id, "reject")
-            self.assertTrue(done and done[0].get("action") == "focus")
+        self.assertTrue(decision["definite_mismatch"])
+        self.assertEqual(("ask_user", "file_mismatch"), (decision["action"], decision["category"]))
+        self.assert_handed_over(item_id, "awaiting_decision")
+        self.assert_no_auto_reject(item_id)
+        self.controls.click.assert_not_called()
+        self.assertFalse(after.get("rejected_files"))
+        path, data = self.reject_by_human(item_id, "file_mismatch")
+        self.assert_released(item_id, path, data)
+        self.assertFalse(self.item(item_id)["rejected_files"][0]["reject_action"]["automatic"])
 
     def test_site_filled_doi_never_auto_rejects(self):
         item_id = self.receive(other_paper_pdf(), doi_origin="site")

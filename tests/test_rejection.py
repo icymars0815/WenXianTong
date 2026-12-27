@@ -13,8 +13,8 @@ class RejectionTests(unittest.TestCase):
     def test_default_manual(self):
         self.assertEqual("ask_user", rejection_decision(self.item, {})["action"])
 
-    def test_explicit_auto_rejects_two_independent_conflicts(self):
-        self.assertEqual("auto_reject", rejection_decision(self.item, self.prefs)["action"])
+    def test_legacy_auto_still_asks_user_on_two_conflicts(self):
+        self.assertEqual("ask_user", rejection_decision(self.item, self.prefs)["action"])
 
     def test_missing_metadata_is_not_auto_rejection(self):
         self.item["verification"] = dict(status="review", title_score=100, primary_dois=[self.item["doi"]], sha256="fixture")

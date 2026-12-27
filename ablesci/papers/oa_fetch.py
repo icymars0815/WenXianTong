@@ -875,6 +875,7 @@ def fetch_open_access(doi, dest_path, email="", total_cap=TOTAL_CAP, browser=Non
                 outcome = run_browser(browser, target, dest_path, attempts, min(BROWSER_CAP, deadline - time.monotonic()), False, profile_dir)
             if outcome == "ok":
                 got, source = dict(ok=True), "Chromium"
+                version = next((c.get("version") for c in info["candidates"] if c["url"] == target), None)
             elif outcome == "challenge":
                 challenge_url = target
         if not got["ok"] and challenge_url:
@@ -884,6 +885,7 @@ def fetch_open_access(doi, dest_path, email="", total_cap=TOTAL_CAP, browser=Non
             elif challenge_mode == "popup":
                 if run_browser(browser, challenge_url, dest_path, attempts, HUMAN_CAP, True, profile_dir) == "ok":
                     got, source = dict(ok=True), "Chromium (visible)"
+                    version = next((c.get("version") for c in info["candidates"] if c["url"] == challenge_url), None)
     if got["ok"]:
         status = "downloaded"
     elif status is None:

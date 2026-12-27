@@ -433,4 +433,4 @@ class LineContextTests(unittest.TestCase):
         from ablesci.website import agent_download
         source = Path(agent_download.__file__).read_text(encoding="utf-8")
         self.assertRegex(source, r"self\._line_ctx = None\s+# patient mode")
-        self.assertRegex(source, r"self\._line_ctx = None\s+# the free-line switch rule never applies to high speed\s+try:\s+speed_button\.click\(\)")
+        self.assertRegex(source, r"self\._line_ctx = None\s+# the free-line switch rule never applies to high speed\s+self\._highspeed = \(attempt, mode, balance\)\s+try:\s+self\.check_highspeed\(item_id\)\s+speed_button\.click\(\)")

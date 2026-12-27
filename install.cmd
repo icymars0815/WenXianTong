@@ -3,35 +3,38 @@ rem WenXianTong one-step install (Windows 10/11). Safe to run again: it only add
 setlocal
 cd /d "%~dp0"
 
+if exist ".venv\Scripts\python.exe" goto check
 set "PY="
 where py >nul 2>nul && set "PY=py -3"
-if not defined PY (
-  where python >nul 2>nul && set "PY=python"
-)
-if not defined PY (
-  echo [install] Python 3.10+ was not found.
-  echo [install] Install it from https://www.python.org/downloads/ ^(tick "Add python.exe to PATH"^), or run:
-  echo [install]     winget install -e --id Python.Python.3.13
-  echo [install] then run install.cmd again.
+if not defined PY where python >nul 2>nul && set "PY=python"
+if not defined PY goto missing
+%PY% -c "import sys; sys.exit(0 if sys.version_info >= (3,12) else 1)"
+if errorlevel 1 goto missing
+echo [install] Creating .venv ...
+%PY% -m venv .venv
+if errorlevel 1 exit /b 1
+
+:check
+".venv\Scripts\python.exe" -c "import sys; sys.exit(0 if sys.version_info >= (3,12) else 1)"
+if errorlevel 1 (
+  echo [install] The existing .venv requires attention. Keep a backup and create a Python 3.12+ environment.
   exit /b 1
 )
-
-if not exist ".venv\Scripts\python.exe" (
-  echo [install] Creating .venv ...
-  %PY% -m venv .venv
-  if errorlevel 1 exit /b 1
-)
-
-echo [install] Installing core download dependencies only ...
-".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r requirements-lock.txt
+echo [install] Installing exact core versions from requirements-lock.txt ...
+".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements-lock.txt
 if errorlevel 1 (
-  echo [install] Locked versions failed; trying the version ranges in requirements.txt ...
-  ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r requirements.txt
-  if errorlevel 1 exit /b 1
+  echo [install] Locked installation failed. Check the preceding error before retrying.
+  exit /b 1
 )
+".venv\Scripts\python.exe" -m pip check
+if errorlevel 1 exit /b 1
 
 echo [install] Checking ...
 echo [install] Optional: kytdl addons list, kytdl addons install codex
 echo [install] OCR and ASReview are optional. Install only for research tasks.
 ".venv\Scripts\python.exe" -m ablesci doctor
 exit /b %ERRORLEVEL%
+
+:missing
+echo [install] Python 3.12+ is required. Install from https://www.python.org/downloads/ then rerun install.cmd.
+exit /b 1

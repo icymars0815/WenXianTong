@@ -782,7 +782,7 @@ class RejectionCategoryTests(unittest.TestCase):
         self.assertNotEqual("auto_reject", rejection_decision(item, prefs)["action"])
         item["doi_origin"] = "user"
         decision = rejection_decision(item, prefs)
-        self.assertEqual(("auto_reject", "file_mismatch"), (decision["action"], decision["category"]))
+        self.assertEqual(("ask_user", "file_mismatch"), (decision["action"], decision["category"]))
         self.assertTrue(decision["reason"].startswith("文件不一致："))
 
     def test_legacy_synced_item_without_origin_is_not_users(self):
@@ -965,7 +965,7 @@ class PopupHandoverTests(unittest.TestCase):
         self.page.layers.append(popup)
         control, state = self.covered_control()
         self.agent.click_or_handover(self.item, control, "采纳")
-        self.assertEqual(2, state["tries"])
+        self.assertEqual(1, state["tries"])
         self.assertNotEqual("attention", self.store.get(self.item).get("status"))
 
     def test_risky_popup_is_never_dismissed_and_hands_over(self):

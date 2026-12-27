@@ -2,6 +2,7 @@
 from collections import Counter
 
 from ablesci.papers import local_library
+from ablesci.flow.core import retracted_dois
 
 
 def public_row(root, row):
@@ -20,7 +21,8 @@ def route_library_find(c, h, body, path, origin):
     if type(limit) is not int or not 1 <= limit <= 200:
         raise ValueError("结果数量须为 1 至 200 的整数")
     matches = local_library.find(root, **terms, year=year, limit=limit)
-    records = [public_row(root, row) for row in matches]
+    warnings = retracted_dois(c.store.snapshot())
+    records = [dict(public_row(root, row), retracted=row.get("doi") in warnings) for row in matches]
     return h.respond(200, dict(ok=True, found=bool(records), count=len(records), records=records))
 
 

@@ -160,7 +160,15 @@ class LibraryCliTests(unittest.TestCase):
     def test_only_the_default_service_is_started_if_unreachable(self):
         for base, token, expected in ((DEFAULT_BASE, TOKEN_PATH, 0), (self.client.base, self.client.token_path, 2)):
             client = Client(base, token)
-            with self.subTest(base=base), patch.object(client, "post", side_effect=[ServiceDown(), {"ok": True}]), \
-                    patch.object(kytdl, "ensure_running") as start_service, contextlib.redirect_stdout(io.StringIO()):
+            with self.subTest(base=base), patch.object(client, "health", side_effect=[ServiceDown(), {"ok": True}]), \
+                    patch.object(client, "post", return_value={"ok": True}) as post, \
+                    patch.object(kytdl, "ROOT", self.root), patch.object(kytdl.time, "sleep"), \
+                    patch.object(kytdl.subprocess, "Popen") as start_service, contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(expected, kytdl.main(["library", "find", DOI, "--json"], client))
                 self.assertEqual(expected == 0, start_service.called)
+                self.assertEqual(int(expected == 0), post.call_count)
+
+    def test_lost_library_response_never_replays_the_post(self):
+        with patch.object(self.client, "post", side_effect=ServiceDown()) as post:
+            self.assertEqual(2, self.cli("library", "find", DOI)[0])
+            self.assertEqual(1, post.call_count)

@@ -309,7 +309,7 @@ class SessionTests(unittest.TestCase):
             (profile / "Cookies").write_bytes(b"sqlite")
             self.assertEqual("prepare", pipeline.plan(NOW)[3]["action"])
 
-    def test_successful_login_records_session_evidence(self):
+    def test_credential_login_is_refused_before_opening(self):
         from ablesci.website.browser_agent import BrowserAgent
         from unittest.mock import MagicMock
         with tempfile.TemporaryDirectory() as temp:
@@ -320,8 +320,10 @@ class SessionTests(unittest.TestCase):
             agent.ensure = MagicMock()
             agent.page = MagicMock()
             agent.page.url = BASE + "/"
-            agent.login(None, {"email": "a@b.c", "password": "pw"})
-            self.assertTrue(store.snapshot()["account_metrics"]["default"]["last_login_time"])
+            with self.assertRaises(ValueError):
+                agent.login(None, {"use_saved": True})
+            agent.ensure.assert_not_called()
+            agent.page.get_by_role.assert_not_called()
 
 
 class WorkflowTests(unittest.TestCase):

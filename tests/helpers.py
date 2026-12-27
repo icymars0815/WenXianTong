@@ -165,7 +165,10 @@ class DownloadHarness:
                 m.count.return_value = 1
                 m.first.get_attribute.return_value = "/assist/download?id=FILE1"
             else:
-                m.filter.return_value.count.return_value = 0
+                detail_doi = getattr(self, "detail_doi", "")
+                m.filter.return_value.count.return_value = int(bool(detail_doi))
+                m.filter.return_value.inner_text.return_value = "DOI " + detail_doi
+                m.filter.return_value.locator.return_value.last.inner_text.return_value = "Fictional test title"
             return m
 
         def locator(selector, **_):
@@ -408,7 +411,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def start(folder, permission=False, session=True):
     server = make_server(0, folder, start_monitor=False, auto_screen=False)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    server.test_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    server.test_thread.start()
     if permission:
         server.store.update_preferences(mcp_website_actions=True, mcp_actions_account="default")
     if session:
@@ -419,8 +423,7 @@ def start(folder, permission=False, session=True):
 def stop(server):
     server.shutdown()
     server.server_close()
-    server.agent.commands.put(("close", None, None))
-    server.agent.thread.join(timeout=2)
+    server.test_thread.join(timeout=2)
 
 
 def add_batch(server, count=3, batch="B1"):

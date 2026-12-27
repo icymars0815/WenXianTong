@@ -53,6 +53,29 @@ class PublishGateListingTests(unittest.TestCase):
         self.agent.sync(None)
         self.assertFalse(account_publish_gate(self.store.snapshot(), "default")["blocked"])
 
+    def test_regular_sync_follows_moving_answers_and_pauses_on_timeout(self):
+        self.store.update_account("default", site_gate=None)
+        self.agent.sync(None)
+        first = self.store.snapshot()["items"]
+        self.assertEqual(2, len(first))
+        self.assertTrue(account_publish_gate(self.store.snapshot(), "default")["blocked"])
+        self.pages[self.first] = ("B", "已采纳", ["?page=2"])
+        self.pages[self.second] = ("A", "求助中", ["?page=1"])
+        self.agent.sync(None)
+        self.assertFalse(account_publish_gate(self.store.snapshot(), "default")["blocked"])
+        self.agent.goto.side_effect = lambda url: self.open_page(url) if url != self.second else self.fail_page()
+        self.agent.sync(None)
+        self.assertIn("分页", account_publish_gate(self.store.snapshot(), "default")["reason"])
+        self.agent.goto.side_effect = self.open_page
+        self.pages[self.second] = ("A", "待确认", ["?page=1"])
+        self.agent.sync(None)
+        gate = account_publish_gate(self.store.snapshot(), "default")
+        self.assertEqual("Fictional study A", self.store.get(gate["item_id"])["title"])
+        self.assertEqual(2, len(self.store.snapshot()["items"]))
+
+    def fail_page(self):
+        raise TimeoutError("fixture page")
+
     def test_foreign_filtered_and_javascript_links_do_not_clear_a_site_refusal(self):
         for url in ("https://fictional.invalid/my/assist-my?page=2", "?page=2&filter=closed", "javascript:void(0)"):
             with self.subTest(url=url):

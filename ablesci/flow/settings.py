@@ -1,14 +1,11 @@
-"""One place for effective settings (refactor stage 2) and the smart mode preset (docs/SMART_MODE_AND_EDITION_ASSESSMENT_20261102.md).
-Smart mode is a single switch the person turns on once: it sets the handful of existing preferences an AI-driven run needs
-(MCP website permission, auto-accepting a raised minimum reward up to a cap, reserve points, default reward, background
-monitor, silent mode) and adds a daily spending cap. Turning it off restores the values it replaced. It never removes a
-human decision: login/captcha, confirming each batch, rejections and anything above the caps still stop and ask."""
+"""Effective settings, optional integrations, account-bound consent and daily limits.
+Turning takeover off explicitly revokes website authority, including any older permission.
+"""
 from datetime import datetime
 
-from ablesci.flow import notifications, task_budget
+from ablesci.flow import notifications, task_budget, recovery
 from ablesci.flow.core import update_account_fields
 from ablesci.website import publish_policy as pp
-from ablesci.papers import zotero_bridge
 from ablesci.website.download_policy import download_settings, chosen_mode
 
 SMART_RULES = "smart-mode-v1"
@@ -22,6 +19,43 @@ AUTO_CONFIRM_RANGE = (0, 50)
 # Preferences smart mode writes; their previous values are kept in smart_snapshot and put back when it is turned off.
 MANAGED = ("mcp_website_actions", "mcp_actions_account", "publish_raise_mode", "publish_raise_rules", "publish_raise_max",
            "publish_reserve_points", "default_reward", "monitor_enabled", "mcp_silent")
+
+
+def zotero_settings(prefs):
+    prefs = prefs or {}
+    on = prefs.get("zotero_enabled") is True
+    collection = prefs.get("zotero_collection")
+    return dict(enabled=on, check=on and prefs.get("zotero_check", True) is not False,
+                save=on and prefs.get("zotero_save", True) is not False, prompted=bool(prefs.get("zotero_prompted")),
+                collection=collection.strip() if isinstance(collection, str) else "")
+
+
+def validate_zotero(body):
+    """Validated preference changes for the optional Zotero integration (any answer also counts as "asked once")."""
+    if not isinstance(body, dict) or not body or set(body) - {"enabled", "check", "save", "prompted", "collection"}:
+        raise ValueError("Zotero 设置参数无效")
+    if any(not isinstance(body[k], bool) for k in body if k != "collection"):
+        raise ValueError("Zotero 设置参数无效")
+    if "collection" in body and (not isinstance(body["collection"], str) or len(body["collection"]) > 200):
+        raise ValueError("Zotero 分类名称无效")
+    changes = dict(zotero_prompted=True)
+    for key in ("enabled", "check", "save"):
+        if key in body:
+            changes["zotero_" + key] = body[key]
+    if "collection" in body:
+        changes["zotero_collection"] = " ".join(body["collection"].split())
+    return changes
+
+
+def zotero_module(*, required=False):
+    """Only load the connector when an enabled feature or an explicit command needs it."""
+    try:
+        from ablesci.papers import zotero_bridge
+    except ImportError:
+        if required:
+            raise ValueError("Zotero 扩展未安装或依赖不完整，文献互助仍可用。") from None
+        return None
+    return zotero_bridge
 
 
 def _is_int(value):
@@ -124,11 +158,57 @@ def smart_on(prefs, account_id, cfg):
     return changes
 
 
+def change_authority(store, active, body):
+    """Switch authority and invalidate queued work in the same durable transaction."""
+    with store.transaction() as data:
+        prefs = data.setdefault("preferences", {})
+        prior = smart(prefs)
+        cfg = validate_smart(body, prefs.get("smart_config"))
+        enabled = body["enabled"]
+        fresh = enabled and not ai_takeover(prefs, active)
+        if enabled:
+            blocked = store.action_block(active)
+            if blocked:
+                raise ValueError(blocked)
+            if fresh and cfg.get("auto_confirm_max"):
+                cfg["auto_confirm_since"] = datetime.now().astimezone().isoformat(timespec="seconds")
+            changes = smart_on(prefs, active, cfg)
+        else:
+            changes = smart_off(prefs)
+        limit = cfg.get("auto_confirm_max", 0) if enabled else 0
+        paused = []
+        for batch in data.get("batches", []):
+            if batch.get("account_id", "default") != active:
+                continue
+            if not enabled or (batch.get("screening_done_at") and (fresh or limit != prior["auto_confirm_max"])):
+                batch.update(prompted=True, auto_retry=[])
+        for item in data["items"]:
+            if item.get("account_id", "default") != active:
+                continue
+            if item.get("source") == "import" and not item.get("publish_action") and not item.get("assist_url"):
+                exceeds = (item.get("request_reward") or 10) > limit
+                if item.get("request_auto_confirmed") and (not enabled or exceeds):
+                    item.update(request_confirmed=False, request_auto_confirmed=False, requires_preview=True)
+                    paused.append(item["id"])
+                if not enabled and item.get("request_confirmed"):
+                    item["resume_required"] = True
+                    paused.append(item["id"])
+                if not enabled or fresh or limit != prior["auto_confirm_max"]:
+                    item.pop("confirmation_wait", None)
+            if not enabled or not item.get("request_confirmed"):
+                item["request_mcp_auto_publish"] = False
+        prefs.update(changes, mcp_action_generation=prefs.get("mcp_action_generation", 0) + 1)
+        store.save()
+    return cfg, paused
+
+
 def smart_off(prefs):
     """Preference changes that turn smart mode off and put back what it replaced (unknown earlier values become unset)."""
     snapshot = (prefs or {}).get("smart_snapshot")
     restored = {k: snapshot.get(k) for k in MANAGED} if isinstance(snapshot, dict) else {}
-    return dict(restored, smart_mode=False, smart_rules="", smart_snapshot=None)
+    # An older permission cannot outlive an explicit stop.
+    restored["mcp_website_actions"] = False
+    return dict(restored, smart_mode=False, smart_rules="", smart_snapshot=None, pipeline_enabled=False)
 
 
 # ---- daily spending (rewards and paid high speed), per account ----
@@ -224,7 +304,7 @@ def record_spend(store, account_id, amount, when=None):
 
 def reserve_spend(data, account_id, key, amount, when=None, *, reuse=False):
     """Reserve before the external action, inside a Store mutation. Return a reason if it cannot proceed."""
-    blocked = task_budget.block(data, account_id, key, amount)
+    blocked = recovery.blocked(data, account_id) or task_budget.block(data, account_id, key, amount)
     if blocked:
         return blocked
     account = _account_metrics(data, account_id)
@@ -320,6 +400,30 @@ def cap_block(prefs, account, amount, when=None):
     return ""
 
 
+def unsubmitted_cost(items, account, exclude=()):
+    """Already approved, but without a site reservation or recorded submission."""
+    pending = _pending_spends(account)
+    return sum(pending_cost(i) for i in items
+               if i["id"] not in exclude and i.get("request_confirmed") and i.get("source") == "import"
+               and not i.get("pdf") and not i.get("publish_action") and not i.get("publish_blocked")
+               and not i.get("assist_url") and publish_spend_key(i["id"]) not in pending)
+
+
+def confirmation_block(data, active, amount, *, exclude=(), when=None, balance=None):
+    """Reserve unsubmitted commitments once across all batches, in addition to site reservations."""
+    account = data.get("account_metrics", {}).get(active, {})
+    prefs = data.get("preferences", {})
+    mine = (i for i in data["items"] if i.get("account_id", "default") == active)
+    committed = unsubmitted_cost(mine, account, exclude)
+    reason = cap_block(prefs, account, amount + committed, when)
+    if reason:
+        return "daily_cap", reason
+    reason = balance_reserve_block(data, active, None, amount + committed, balance=balance)
+    if reason:
+        return "reserve", "超出可用额度：" + reason
+    return "", ""
+
+
 def pending_cost(item, default=10):
     recorded = (item.get("spending_wait") or {}).get("points")
     return recorded if _is_int(recorded) and recorded > 0 else item.get("request_reward") or default
@@ -342,26 +446,44 @@ def daily_cap_task(prefs, account, items=(), when=None):
                     ((i.get("spending_wait") or {}).get("operation") == "download" and (i.get("stage") or stage_of(i)) in ("attention", "fulfilled")))]
     default = prefs.get("default_reward") or 10
     item = next((i for i in pending if cap_block(prefs, account, incremental_pending_cost(i, account, default, when), when)), None)
-    amount = incremental_pending_cost(item, account, default, when) if item else 1
-    if not cap_block(prefs, account, amount, when):
-        return None
+    committed = 0
+    if item:
+        amount = incremental_pending_cost(item, account, default, when)
+    else:
+        item = next((i for i in items if not i.get("request_confirmed")
+                     and (i.get("confirmation_wait") or {}).get("kind") == "daily_cap"
+                     and (i.get("stage") or stage_of(i)) == "queued"), None)
+        amount = item["confirmation_wait"]["points"] if item else 0
+        if item:
+            committed = unsubmitted_cost(items, account)
     spent = spent_today(account, when)
     pending_points = pending_today(account, when)
-    proposed = spent + pending_points + amount
-    command = "kytdl ai on --daily-cap %d --confirmed" % proposed if proposed <= CAP_RANGE[1] else None
-    usage = "今日已花费 %d 积分" % spent
+    cap = cfg["daily_cap"]
+    proposed = spent + pending_points + committed + amount
+    if proposed < cap or (proposed == cap and item):
+        return None
+    usage = f"今日已花费 {spent} 积分"
     if pending_points:
-        usage += "，另有 %d 积分待核实" % pending_points
-    prompt = "%s，上限 %d 积分%s。是否同意将每日上限调到 %d 积分并继续？新上限以后每天也会生效。" % (
-        usage, cfg["daily_cap"], "，下一笔需要 %d 积分" % amount if item and amount else "", proposed)
-    if command is None:
-        prompt = "%s，下一笔 %d 积分将超过可设置的最高上限 %d。请问后续任务如何安排？" % (usage, amount, CAP_RANGE[1])
-    return dict(kind="daily_cap_reached", id=item.get("id") if item else None, requires_user=True,
-                spent_today=spent, pending_today=pending_points, daily_cap=cfg["daily_cap"], next_points=amount,
-                suggested_daily_cap=proposed, prompt=prompt, confirmation_command=command,
-                next="立即把 prompt 告诉用户并询问；用户同意具体新上限后执行 confirmation_command，再继续 watch；不同意则保持现有限制。" if command else
-                     "立即告诉用户已达到可设置的上限，询问后续安排；不要继续花费。",
-                key="%s:%d:%d:%d" % (_day(when), spent + pending_points, cfg["daily_cap"], amount))
+        usage += f"，另有 {pending_points} 积分待核实"
+    if committed:
+        usage += f"，已确认未发布 {committed} 积分"
+    command = None
+    if not item:
+        prompt = f"{usage}，已达到每日上限 {cap} 积分。"
+        next_step = "今日额度已用完，次日重新核对。"
+    elif proposed > CAP_RANGE[1]:
+        prompt = f"{usage}，下一笔 {amount} 积分将超过可设置的最高上限 {CAP_RANGE[1]}。"
+        next_step = "请本人安排后续任务，暂不继续花费。"
+    else:
+        prompt = (f"{usage}，上限 {cap} 积分，下一笔需要 {amount} 积分。"
+                  f"是否同意将每日上限调到 {proposed} 积分并继续？新上限以后每天也会生效。")
+        next_step = "先询问本人是否同意具体新上限，同意后才可执行 confirmation_command，否则保持现有限制。"
+        command = f"kytdl ai on --daily-cap {proposed} --confirmed"
+    return dict(kind="daily_cap_reached", id=item.get("id") if item else None, requires_user=bool(item),
+                spent_today=spent, pending_today=pending_points, confirmed_unpublished=committed,
+                daily_cap=cap, next_points=amount, suggested_daily_cap=proposed if command else None,
+                prompt=prompt, confirmation_command=command, next=next_step,
+                key=f"{_day(when)}:{spent + pending_points}:{cap}:{amount}:{committed}")
 
 
 # ---- the one place to read every effective setting ----
@@ -375,7 +497,7 @@ def effective(prefs, account=None, account_id=None):
                 mcp=dict(website_actions=bool(prefs.get("mcp_website_actions")), account=prefs.get("mcp_actions_account", "default"),
                          silent=prefs.get("mcp_silent") is not False),
                 download=download_settings(prefs), highspeed=dict(mode=mode, chosen_by_user=chosen),
-                notifications=notifications.settings(prefs), zotero=zotero_bridge.settings(prefs),
+                notifications=notifications.settings(prefs), zotero=zotero_settings(prefs),
                 oa=dict(first=prefs.get("oa_first", True) is not False, contact_email=bool(prefs.get("oa_contact_email")),
                         challenge_mode=prefs.get("oa_challenge_mode", "prompt")),
                 monitor_enabled=bool(prefs.get("monitor_enabled")))

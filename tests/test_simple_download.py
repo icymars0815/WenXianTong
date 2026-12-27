@@ -113,7 +113,7 @@ class SimpleDownloads(unittest.TestCase):
         failed, preview = result["next_actions"]
         self.assertEqual(dict(action="oa_failed", number=3), failed)
         self.assertEqual(["confirm", tid, "--ids", a, "--json"], preview["args"])
-        details = self.cli(*preview["args"][:-1], code=1)
+        details = self.cli(*preview["args"][:-1])
         self.assertEqual(10, details["estimated_points"])
         self.assertTrue(details["preview_id"])
         self.assertFalse(self.store.get(a)["request_confirmed"])
@@ -183,7 +183,11 @@ class SimpleDownloads(unittest.TestCase):
         item = self.store.get(iid)
         self.assertFalse(item["request_confirmed"])
         self.assertEqual(("oa_failed", True), kytdl.get_row(item, dict(phase="awaiting_confirmation"), {}, 0, auto=10))
-        self.assertEqual("oa_failed", self.cli("get", item["doi"], code=4)["papers"][0]["status"])
+        reply = self.cli("get", item["doi"], code=4)
+        self.assertEqual(("attention", "failed", iid),
+                         tuple(reply["papers"][0][k] for k in ("status", "oa_status", "id")))
+        self.assertFalse(any(a["action"] == "preview_points" for a in reply["next_actions"]))
+        self.assertFalse(self.store.get(iid)["request_confirmed"])
 
 
 class OptionalSetup(unittest.TestCase):

@@ -1,5 +1,13 @@
 # 更新记录
 
+## 1.11.0.dev0（本地开发版，未发布）
+
+- 日常入口收拢到 `get`、`task`、`confirm`、`inbox`、`status`。完整清单用 `--help-all`。`get` 默认保留任务，`--brief` 只精简输出。`import` 与 `oa --download` 固定为免费任务。
+- **脚本兼容提示**　`confirm` 成功预览改为退出码 0、`code=preview`。批量和单篇确认必须同时传入 `--preview-id` 与 `--confirmed`。受阻条目看 `needs_action`、`paused` 和 `next_actions`。从旧版切换前请等在途操作结束，再重启本机后台。
+- 原子保存授权和费用记录。关闭接管暂停网站动作，降额重新校验。备份回退后先完整同步并由本人核对 `recover`。登录和驳回保留给本人。
+- 增强书目、撤稿、PDF 完整性与摘要核验。统一任务、单篇、归档、交付和收件箱状态。查询进展时保留用户修改。
+- 停用的扩展不再随日常互助载入。基础安装要求 Python 3.12 或更高。可选功能说明移至 [可选工具](docs/OPTIONAL_TOOLS.md)。
+
 ## 1.10.0 — 2026-12-12
 
 - 新增可选的 [Codex 文献通技能](ablesci/cli/skills/wenxiantong/SKILL.md)。用 `kytdl addons install codex` 安装，`kytdl addons list codex --json` 核对状态。OCR 和 ASReview 可按需单独安装。

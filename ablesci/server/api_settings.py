@@ -7,13 +7,11 @@ from ablesci.website.download_policy import RULES_VERSION, HIGHSPEED_MODES, FORC
 from ablesci.flow.monitor import validate_monitor
 from ablesci.flow.pipeline import PIPELINE_RULES_VERSION, rules_ok
 from ablesci.flow.ratelimit import validate_limits
-from ablesci.website.rejection_policy import REJECTION_RULES_VERSION
 from ablesci.server import app_info
 from ablesci.flow import intake
 from ablesci.flow import notifications
 from ablesci.website import publish_policy as pp
 from ablesci.flow import settings as app_settings
-from ablesci.papers import zotero_bridge
 
 
 def route_preferences(c, h, body, path, origin):
@@ -25,34 +23,35 @@ def route_preferences(c, h, body, path, origin):
         points_now = store.snapshot().get("account_metrics", {}).get(accounts.active_id, {}).get("points")
         store.update_preferences(default_reward=intake.validate_reward(body["default_reward"], points_now))
         return h.respond(200, {"ok": True})
-    if "disclaimer_ack" in body:
+    if "disclaimer_ack" in body and "smart_mode" not in body:
         if body["disclaimer_ack"] is not True:
             raise ValueError("参数无效")
         store.update_preferences(disclaimer_ack=app_info.DISCLAIMER_VERSION)
         return h.respond(200, {"ok": True})
     if "smart_mode" in body:
-        prefs_now = store.snapshot().get("preferences", {})
-        cfg = app_settings.validate_smart(body["smart_mode"], prefs_now.get("smart_config"))
+        with store.transaction():
+            active = accounts.active_id
+            if body.get("expected_account", active) != active:
+                raise ValueError("设置接管时账户已切换，请重新核对当前账户")
+            if "disclaimer_ack" in body:
+                if body["disclaimer_ack"] is not True:
+                    raise ValueError("请核对使用说明")
+                store.update_preferences(disclaimer_ack=app_info.DISCLAIMER_VERSION)
+            cfg, paused = app_settings.change_authority(store, active, body["smart_mode"])
         if body["smart_mode"]["enabled"]:
-            store.update_preferences(**app_settings.smart_on(prefs_now, accounts.active_id, cfg))
             monitor.set_enabled(True)
-            store.event("智能模式已开启：MCP 网站操作、最低悬赏自动接受（≤%d）、保留 %d 积分、每日花费上限 %d 积分、后台监控、静默模式。"
-                        % (cfg["raise_max"], cfg["reserve"], cfg["daily_cap"])
-                        + ("每篇不超过 %d 积分的求助无需逐条确认。" % cfg["auto_confirm_max"] if cfg.get("auto_confirm_max") else ""))
+            store.event("已开启接管。单篇免确认 %d 积分，保留 %d 积分，每日上限 %d 积分。"
+                        % (cfg.get("auto_confirm_max", 0), cfg["reserve"], cfg["daily_cap"]))
         else:
-            changes = app_settings.smart_off(prefs_now)
-            store.update_preferences(**changes)
-            monitor.set_enabled(bool(changes.get("monitor_enabled")))
-            if not changes.get("mcp_website_actions"):
-                pipeline.pause_mcp()
-            store.event("智能模式已关闭，相关设置已恢复为开启前的值。")
+            monitor.set_enabled(bool(store.snapshot()["preferences"].get("monitor_enabled")))
+            store.event("接管已关闭，网站操作已暂停，已暂停 %d 条未发布求助。" % len(paused))
         pipeline.resume_spending_waits()
         pipeline.notify_spending_limit()
         pipeline.kick()
-        return h.respond(200, {"ok": True, "smart": app_settings.smart(store.snapshot().get("preferences", {}))})
+        return h.respond(200, {"ok": True, "paused": paused, "smart": app_settings.smart(store.snapshot().get("preferences", {}))})
     if "zotero" in body:
-        store.update_preferences(**zotero_bridge.validate(body["zotero"]))
-        return h.respond(200, {"ok": True, "zotero": zotero_bridge.settings(store.snapshot().get("preferences", {}))})
+        store.update_preferences(**app_settings.validate_zotero(body["zotero"]))
+        return h.respond(200, {"ok": True, "zotero": app_settings.zotero_settings(store.snapshot().get("preferences", {}))})
     if "setup_email_hint_hidden" in body:
         if body["setup_email_hint_hidden"] is not True:
             raise ValueError("参数无效")
@@ -73,13 +72,9 @@ def route_preferences(c, h, body, path, origin):
         store.event("MCP 科研通操作权限已" + ("开启" if enabled else "关闭"))
         return h.respond(200, {"ok": True})
     if "rejection_mode" in body:
-        mode = body["rejection_mode"]
-        if mode not in {"manual", "auto"}:
-            raise ValueError("请选择手动或自动驳回模式")
-        if mode == "auto" and body.get("rejection_rules_version") != REJECTION_RULES_VERSION:
-            raise ValueError("请先确认自动驳回规则")
-        store.update_preferences(rejection_mode=mode, rejection_rules_version=REJECTION_RULES_VERSION if mode == "auto" else "")
-        store.event("驳回模式已设为" + ("自动，仅当 DOI 与标题均明确不符时才提交驳回。" if mode == "auto" else "手动，异常情况由用户判断。"))
+        if body["rejection_mode"] != "manual":
+            raise ValueError("驳回必须由用户本人决定")
+        store.update_preferences(rejection_mode="manual", rejection_rules_version="")
         return h.respond(200, {"ok": True})
     if "download_settings" in body or body.get("download_reset") is not None:
         if body.get("download_reset") is not None:

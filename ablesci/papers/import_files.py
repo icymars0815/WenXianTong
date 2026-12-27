@@ -93,13 +93,13 @@ def import_file(filename, binary, *, preserve_rows=False):
         aliases.update(journal="journal", 期刊="journal")
     header = [aliases.get(re.sub(r"[\s_-]", "", c).lower()) for c in rows[0]]
     records = []
-    for row in rows[1:] if any(header) else rows:
+    for line_no, row in enumerate(rows[1:] if any(header) else rows, start=2 if any(header) else 1):
         if not any(c.strip() for c in row): continue
         if any(header):
             fields = {key: row[i] for i, key in enumerate(header) if key and i < len(row)}
             records.append(make_record(fields.get("title", ""), split_authors(fields.get("authors", "")), fields.get("doi", ""), "CSV", fields.get("year")))
             if preserve_rows:
-                records[-1].update(raw="\t".join(row)[:2000], journal=fields.get("journal", "")[:500])
+                records[-1].update(source_line=line_no, raw="\t".join(row)[:2000], journal=fields.get("journal", "")[:500])
         else:
             records.extend(parse_references("\t".join(row), preserve_rows=preserve_rows))
         if len(records) > 200: raise ValueError("每次最多导入 200 篇")

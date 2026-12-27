@@ -24,7 +24,7 @@ from ablesci.system.instance_lock import InstanceLock, AlreadyRunning
 from ablesci.server.mcp_api import McpApi, PermissionDenied
 from ablesci.flow.monitor import Monitor
 from ablesci.flow.notifications import Notifier
-from ablesci.flow.pipeline import PIPELINE_RULES_VERSION, Pipeline, stage_of, gate, next_step, rules_ok, has_session, acquisition_state
+from ablesci.flow.pipeline import PIPELINE_RULES_VERSION, Pipeline, stage_of, gate, next_step, rules_ok, has_session, acquisition_state, automatic_pending
 from ablesci.flow.ratelimit import LIMIT_DEFAULTS, LIMIT_RANGES, limit_settings
 from ablesci.website.rejection_policy import rejection_decision, reject_rules
 from ablesci.flow.task_states import workflow_state
@@ -36,7 +36,31 @@ from ablesci.flow import intake
 from ablesci.flow import notifications
 from ablesci.website import publish_policy as pp
 from ablesci.flow import settings as app_settings
-from ablesci.papers import zotero_bridge
+
+
+class LocalService(ThreadingHTTPServer):
+    """Own the lifetime of the schedulers and browser, including embedded test servers."""
+
+    def stop_background(self):
+        self.monitor.close()
+        self.pipeline.close()
+        self.agent.request_stop()
+        if self.agent.thread.is_alive() and not getattr(self, "_closing", False):
+            self._closing = True
+            self.agent.commands.put(("close", None, None))
+
+    def server_close(self):
+        if hasattr(self, "monitor"):
+            self.stop_background()
+            # A final scheduler pass may still own a newly started file worker.
+            for worker in (self.monitor.thread, self.pipeline.thread):
+                if worker and worker is not threading.current_thread() and worker.is_alive():
+                    worker.join(timeout=5)
+            for worker in (self.pipeline.oa_thread, self.pipeline.zotero_thread, self.pipeline.library_thread,
+                           self.pipeline.delivery_thread, self.agent.thread, getattr(self.agent.worker, "thread", None)):
+                if worker and worker is not threading.current_thread() and worker.is_alive():
+                    worker.join(timeout=5)
+        super().server_close()
 
 
 def make_server(port=8769, data_root=None, startup_dir=None, start_monitor=True, auto_screen=True):
@@ -50,8 +74,9 @@ def make_server(port=8769, data_root=None, startup_dir=None, start_monitor=True,
     openalex_vault = OpenAlexKeyVault(store.root)
     ai.restore(store.snapshot().get("preferences", {}).get("ai_settings"))
     report_cache = {}   # the last previewed report: "让 AI 分析" sends exactly this text, nothing else
-    pipeline = Pipeline(store, accounts, agent)
+    pipeline = Pipeline(store, accounts, agent, start=start_monitor or auto_screen)
     notifier = Notifier(store)
+    notifier.active_account = lambda: accounts.active_id
     pipeline.notifier = notifier
     agent.notifier = notifier
     pipeline.auto_screen = auto_screen
@@ -86,10 +111,7 @@ def make_server(port=8769, data_root=None, startup_dir=None, start_monitor=True,
     write_token(store.root, token)   # the command line reads it; only this Windows user can read data/
 
     def shutdown_service(server_ref):
-        agent.request_stop()
-        pipeline.close()
-        monitor.close()
-        agent.commands.put(("close", None, None))
+        server_ref.stop_background()
         def close_service():
             agent.thread.join(timeout=50)
             server_ref.shutdown()
@@ -98,14 +120,7 @@ def make_server(port=8769, data_root=None, startup_dir=None, start_monitor=True,
     def handle_verification(item_id, allow_website=True):
         item = store.get(item_id)
         decision = rejection_decision(item, store.snapshot().get("preferences", {}))
-        if not allow_website and decision["action"] == "auto_reject":
-            decision.update(action="ask_user", reason="仅完成本地核对，未提交驳回。")
         store.update(item_id, rejection=decision)
-        if decision["action"] == "auto_reject" and allow_website:
-            try:
-                agent.enqueue("reject_auto", item_id)
-            except ValueError:
-                store.event("检测到文件与求助明确不符，但浏览器正忙，未提交驳回。请稍后重新核对或手动处理。")
 
     ctx = SimpleNamespace(store=store, accounts=accounts, agent=agent, ai=ai, openalex_vault=openalex_vault, report_cache=report_cache, pipeline=pipeline, notifier=notifier, monitor=monitor, autostart=autostart, session_now=session_now, mcp_api=mcp_api, shutdown_service=shutdown_service, handle_verification=handle_verification)   # what the api_* routes may use
 
@@ -134,6 +149,9 @@ def make_server(port=8769, data_root=None, startup_dir=None, start_monitor=True,
             if not self.valid_host():
                 return self.respond(403, {"error": "仅允许本地地址访问"})
             path = urlparse(self.path).path
+            if path == "/api/health":
+                return self.respond(200, dict(running=True, version=app_info.APP_VERSION, idempotent_tasks=True,
+                                              confirmation_receipts=True, active_account_id=accounts.active_id))
             if path == "/":
                 text = "%s is running. It has no window: use the kytdl command (see README.md)." % app_info.APP_NAME_ASCII
                 return self.respond(200, text.encode(), "text/plain; charset=utf-8")
@@ -143,16 +161,19 @@ def make_server(port=8769, data_root=None, startup_dir=None, start_monitor=True,
                 if target is None or not target.is_file():
                     return self.respond(404, {"error": "链接无效或已过期"})
                 return self.respond(200, target.read_bytes(), "application/pdf")
+            if path == "/api/status":
+                return self.respond(200, mcp_api.status(bool(agent.busy or not agent.commands.empty())))
             if path == "/api/state":
-                try:
-                    deletion.sweep(store, notifier)
-                except Exception:
-                    pass
                 snapshot = store.snapshot()
                 snapshot["account"] = snapshot.get("account_metrics", {}).get(accounts.active_id, {})
                 active_items = [i for i in snapshot["items"] if i.get("source") == "demo" or i.get("account_id", "default") == accounts.active_id]
                 publish_gate = gate(active_items, snapshot["account"])
+                for i in active_items:
+                    if deletion.expired(i):
+                        i["site_file_deleted"] = True   # project only, the monitor persists the event
+                actions_enabled = not store.action_block(accounts.active_id)
                 snapshot["items"] = [dict(i, workflow=workflow_state(i), stage=stage_of(i), deletion=deletion.view(i),
+                                          automatic_pending=(actions_enabled and automatic_pending(i, snapshot.get("preferences", {}), accounts.active_id)),
                                           acquisition=acquisition_state(i, publish_gate)) for i in active_items]
                 snapshot.pop("account_metrics", None)
                 for internal in ("monitor", "notifications", "publish_times", "tasks"):
@@ -171,7 +192,10 @@ def make_server(port=8769, data_root=None, startup_dir=None, start_monitor=True,
                 snapshot["batches"] = intake.public_batches(store.snapshot(), accounts.active_id, prefs_now, points)
                 snapshot["reward"] = dict(steps=list(intake.REWARD_STEPS), min=intake.REWARD_MIN, cap=intake.reward_cap(points),
                                           default=intake.default_reward(prefs_now, points))
-                snapshot["zotero"] = dict(zotero_bridge.settings(prefs_now), **zotero_bridge.status())
+                snapshot["zotero"] = app_settings.zotero_settings(prefs_now)
+                if snapshot["zotero"]["enabled"]:
+                    connector = app_settings.zotero_module()
+                    snapshot["zotero"].update(connector.status() if connector else dict(state="unavailable"))
                 snapshot["settings"] = app_settings.effective(prefs_now, snapshot["account"], accounts.active_id)
                 snapshot["about"] = dict(version=app_info.APP_VERSION, repo_url=app_info.REPO_URL, issue_enabled=bool(applog.issue_url(app_info.REPO_URL, "t", "b")),
                                          disclaimer_version=app_info.DISCLAIMER_VERSION, disclaimer_pending=prefs_now.get("disclaimer_ack") != app_info.DISCLAIMER_VERSION)
@@ -272,7 +296,7 @@ def make_server(port=8769, data_root=None, startup_dir=None, start_monitor=True,
                 applog.record(store, "api", urlparse(self.path).path, exc)
                 return self.respond(500, {"error": "操作未完成，请检查文件权限或重启软件。已保存的数据不受影响"})
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = LocalService(("127.0.0.1", port), Handler)
     server.store = store
     server.agent = agent
     server.accounts = accounts
@@ -280,7 +304,6 @@ def make_server(port=8769, data_root=None, startup_dir=None, start_monitor=True,
     server.pipeline = pipeline
     server.monitor = monitor
     server.mcp_api = mcp_api
-    pipeline.zotero_offers = zotero_bridge.FileOffers()
     pipeline.file_base = f"http://127.0.0.1:{server.server_port}"
     server.notifier = notifier
     server.open_path = open_with_system

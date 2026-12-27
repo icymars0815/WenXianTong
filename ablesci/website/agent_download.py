@@ -124,6 +124,7 @@ class DownloadMixin:
                         highspeed_payment=dict(file_id=file_id, status="uncertain", points=fee, time=now(),
                                                prior_day_uncertain=attempt["crossed_date"]))
 
+        self.assert_site_action(item_id, account_id)
         self.store.mutate_item(item_id, start)
         if attempt["error"]:
             raise ValueError("未使用付费高速通道：" + attempt["error"])
@@ -232,6 +233,15 @@ class DownloadMixin:
         if message:
             self.store.event(message)
         file_id = (parse_qs(urlparse(url).query).get("id") or [""])[0]
+        # A paid shortcut that the task cannot afford must never bypass the free lines.
+        with self.store.lock:
+            data = self.store.data
+            account_id = item.get("account_id", "default")
+            key = self.highspeed_spend_key(item_id, file_id)
+            if task_budget.block(data, account_id, key, self.HIGHSPEED_FEE) and (
+                    type(fresh) is not int or app_settings.balance_reserve_block(
+                        data, account_id, None, 0, balance=fresh, reserve=FORCE_DEFAULT_POINTS)):
+                mode = "off"
         extra = {}
         if actual_doi and not item.get("doi"):
             extra["doi_origin"] = "site"      # filled in by the site's smart extraction, not by the person
@@ -392,7 +402,9 @@ class DownloadMixin:
                     attempt = self.start_highspeed_attempt(item_id, file_id, clicks, balance)
                     self._record_ctx = dict(line=HIGHSPEED, history=history)   # speed history only; the switch rule never applies
                     self._line_ctx = None                # the free-line switch rule never applies to high speed
+                    self._highspeed = (attempt, mode, balance)
                     try:
+                        self.check_highspeed(item_id)
                         speed_button.click()
                         confirmation = self.confirm_highspeed(item_id)
                     except HighspeedCancelled:
@@ -402,6 +414,8 @@ class DownloadMixin:
                         if attempt["may_charge"]:
                             self.finish_highspeed_attempt(item_id, attempt, mode, "uncertain")
                         raise
+                    finally:
+                        self._highspeed = None
                     self.finish_highspeed_attempt(item_id, attempt, mode, confirmation)
                 # Paid attempt: don't cut it off with the free-line cap (real 2026-10-20: high speed ran ~20 KB/s and restarted once).
                 hs_settings = dict(settings, line_max_minutes=longer_minutes(settings))
@@ -689,8 +703,35 @@ class DownloadMixin:
         self.store.event("文件已保存（保留科研通原文件名 " + path.name + "）并完成 PDF 核对，未自动采纳或驳回。", item_id=item_id, kind="download", action="focus")
         decision = rejection_decision(self.store.get(item_id), self.store.snapshot().get("preferences", {}))
         self.store.update(item_id, rejection=decision)
-        if decision["action"] == "auto_reject":
-            self.reject(item_id, automatic=True)
+
+    def check_highspeed(self, item_id):
+        self.assert_mcp_authority()
+        if not getattr(self, "_highspeed", None):
+            return
+        attempt, mode, balance = self._highspeed
+        key, active = attempt["key"], attempt["account_id"]
+        with self.store.lock:
+            self.assert_site_action(item_id, active)
+            data = self.store.data
+            account = data.get("account_metrics", {}).get(active, {})
+            prefs = data.get("preferences", {})
+            if resolve_highspeed(prefs, balance)[0] != mode:
+                raise PreconditionError("高速下载设置已改变，已停止")
+            if attempt["may_charge"]:
+                pending = account.get("spend_pending", {}).get(key, {})
+                if (prefs.get("rules_version") != RULES_VERSION or pending.get("point") != self.HIGHSPEED_FEE
+                        or pending.get("day") != datetime.now().astimezone().date().isoformat()):
+                    raise PreconditionError("高速费用授权发生变化，已停止")
+                cfg = app_settings.smart(prefs)
+                reason = (task_budget.block(data, active, key, self.HIGHSPEED_FEE)
+                          or app_settings.cap_block(prefs, account, 0)
+                          or app_settings.balance_reserve_block(data, active, key, self.HIGHSPEED_FEE,
+                                                              balance=balance, reserve=cfg["reserve"] if cfg["enabled"] else 0))
+                if reason:
+                    raise PreconditionError(reason)
+            elif not attempt["paid"] and app_settings.balance_reserve_block(
+                    data, active, None, 0, balance=balance, reserve=FORCE_DEFAULT_POINTS):
+                raise PreconditionError("当前余额已不满足免费条件，已停止")
 
     def confirm_highspeed(self, item_id, wait_ms=6000):
         """The site asks "高速通道提示 / 确认使用高速通道" after the high-speed click unless the browser has snoozed it
@@ -715,6 +756,7 @@ class DownloadMixin:
                 ok = layer.locator(".layui-layer-btn a").filter(has_text="确认使用高速通道")
                 if _count(ok) != 1 or self.stop.is_set():
                     raise ValueError("未能唯一确认高速通道提示的确认按钮，或已停止")
+                self.check_highspeed(item_id)
                 ok.first.click()
                 self.store.update(item_id, highspeed_confirm=dict(status="confirmed", time=now()))
                 self.store.event("已在科研通的“高速通道提示”中确认使用高速通道（费用规则与已确认的一致）。", item_id=item_id, kind="download")

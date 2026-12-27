@@ -39,7 +39,7 @@ def route_import(c, h, body, path, origin):
     skipped = 0
     needs_local_identity = False
     for record, outcome in zip(records, intake.local_results(store, records)):
-        result = outcome or intake.queue_record(store, record, active, batch_id=batch_id)
+        result = outcome or intake.queue_record(store, record, active, batch_id=batch_id, free_only=body.get("free_only") is True)
         if result.get("status") == "done":
             if any(hit["doi"] == result["doi"] for hit in local_hits):
                 skipped += 1
@@ -47,7 +47,7 @@ def route_import(c, h, body, path, origin):
                 local_hits.append(result)
         elif result.get("status") == "reference_mismatch":
             reference_conflicts.append(result)
-        elif result.get("status") == "needs_reference":
+        elif result.get("status") in ("needs_reference", "needs_check"):
             reference_reviews.append(result)
             needs_local_identity = True
         else:

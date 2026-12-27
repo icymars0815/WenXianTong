@@ -31,7 +31,7 @@ class LocalAcquisitionTests(unittest.TestCase):
         self.addCleanup(stop, self.server)
         self.server.monitor.close()
         self.server.pipeline.close()
-        self.server.pipeline.thread.join(timeout=2)
+        self.assertFalse(self.server.pipeline.thread.is_alive())
         self.store = self.server.store
         self.client = Client(f"http://127.0.0.1:{self.server.server_port}", self.store.root / ".token")
 
@@ -118,7 +118,10 @@ class LocalAcquisitionTests(unittest.TestCase):
             with contextlib.redirect_stdout(stdout):
                 self.assertEqual(0, kytdl.main(["get", DOI], self.client))
             self.assertIn(str(expected), stdout.getvalue())
-        self.assertEqual(before, self.store.snapshot())
+        after = self.store.snapshot()
+        self.assertEqual(2, len(after["tasks"]))
+        for key in ("items", "batches", "account_metrics"):
+            self.assertEqual(before.get(key), after.get(key))
 
     def test_mixed_batch_queues_only_archive_misses(self):
         path = self.archive()
@@ -141,7 +144,10 @@ class LocalAcquisitionTests(unittest.TestCase):
         self.assertEqual(4, code)
         self.assertEqual("reference_mismatch", reply["papers"][0]["status"])
         self.assertNotIn("path", reply["papers"][0])
-        self.assertEqual(before, self.store.snapshot())
+        after = self.store.snapshot()
+        self.assertIn(reply["task_id"], after["tasks"])
+        for key in ("items", "batches", "account_metrics"):
+            self.assertEqual(before.get(key), after.get(key))
 
     def test_no_doi_citation_requires_matching_author_and_year(self):
         path = self.archive()
