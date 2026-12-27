@@ -16,7 +16,9 @@
 
 ## 安装与更新
 
-Windows 10/11 需要 Python 3.12 或更高版本，以及 Edge 或 Chrome。打开命令提示符（CMD），运行下面的命令。没有 Git 也可以[下载主分支 ZIP](https://github.com/icymars0815/WenXianTong/archive/refs/heads/main.zip)，解压后进入项目目录，从 `install.cmd` 开始。
+Windows 10/11 需要 Python 3.12 或更高版本，以及 Edge 或 Chrome。从 [GitHub 正式版](https://github.com/icymars0815/WenXianTong/releases/latest) 下载文件名以 `-Windows.zip` 结尾的源码包，解压后打开命令提示符（CMD），进入项目目录，从 `install.cmd` 开始。首次安装需要联网下载依赖。
+
+使用 Git 跟随主分支更新时，运行以下命令。
 
 ```bat
 git clone https://github.com/icymars0815/WenXianTong.git
